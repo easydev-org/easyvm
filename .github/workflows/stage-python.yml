@@ -164,6 +164,39 @@ jobs:
           echo "DAEMON_WORK=$DAEMON_WORK (the daemon's name for the same directory)"
           ls -ld "$WORK"
 
+      - name: pull a rootfs tarball, when the leg names one
+        # A MICROVM BOOTS A KERNEL, AN INITRAMFS AND A DISK, AND THE THREE ARE ONE TARBALL because
+        # `oci-push` mirrors one file. Every other stage pulls a single `.qcow2`; this is the other
+        # shape, and it is a matrix field rather than a new input so a leg says which it is.
+        #
+        # THE FILES LAND IN `$WORK` WITH THE NAMES THE SCRIPT'S ARGV USES (`alpine.qcow2`,
+        # `alpine-vmlinuz`, `alpine-initramfs`), because a microvm's kernel is passed to qemu by
+        # path and a wrong name is `qemu: could not load kernel`.
+        # A MATRIX FIELD A LEG DOES NOT SET IS `null`, AND `!= ''` IS NOT ENOUGH TO EXCLUDE IT -
+        # the existing legs in this repository compare `matrix.seed != ''` and rely on the same
+        # coercion, so this matches them rather than inventing a second check.
+        if: matrix.rootfs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="${{ matrix.rootfs }}"
+          file="$tag.tar"
+          script="$WORK/.github/pull-artifact.sh"
+          [ -f "$script" ] || {
+            echo "::error::this repository has no .github/pull-artifact.sh"
+            exit 1
+          }
+          repo="$(printf '%s' '${{ inputs.disks_repository }}' | tr '[:upper:]' '[:lower:]')"
+          echo "=== pull $tag (a tarball of the files a microvm boots)"
+          sh "$script" ghcr.io "$repo" "$tag" "$WORK/$file" || {
+            echo "::error::$tag is not in $repo"
+            exit 1
+          }
+          tar -xf "$WORK/$file" -C "$WORK"
+          rm -f "$WORK/$file"
+          ls -l "$WORK"/*.qcow2 "$WORK"/*vmlinuz* "$WORK"/*initramfs* 2>/dev/null || ls -l "$WORK"
+
       - name: pull the input disk
         # AN INSTALL HAS NO INPUT. Every other leg pulls the disk the leg before it published, and
         # THE SCRIPT THAT DOES IT IS THE CALLER'S - `.github/pull-artifact.sh`, the same one
