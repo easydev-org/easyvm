@@ -1,0 +1,98 @@
+package daemon
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/easydev-org/easyvm/internal/protocol"
+)
+
+// LAUNCH REFUSES BY NAME, BEFORE IT TOUCHES A DISK OR A SLOT.
+//
+// A `launch` with no argv is the mistake a Python caller makes when it builds the list from a spec
+// that came back empty - and if that reached qemu the answer would be "qemu exited", which names
+// nothing. The refusal names the field and says what it is.
+func TestLaunchRefusesWithoutArgs(t *testing.T) {
+	d := &Daemon{work: t.TempDir()}
+	resp := d.handle(Request{Command: protocol.CommandLaunch, Disk: "disk.qcow2"})
+	if resp.OK {
+		t.Fatal("a launch with no args must be refused")
+	}
+	if !strings.Contains(resp.Error, "args") {
+		t.Fatalf("the refusal should name `args`; got %q", resp.Error)
+	}
+}
+
+func TestLaunchRefusesWithoutDisk(t *testing.T) {
+	d := &Daemon{work: t.TempDir()}
+	resp := d.handle(Request{Command: protocol.CommandLaunch, Args: []string{"-m", "1"}})
+	if resp.OK {
+		t.Fatal("a launch with no disk must be refused")
+	}
+	if !strings.Contains(resp.Error, "disk") {
+		t.Fatalf("the refusal should name `disk`; got %q", resp.Error)
+	}
+}
+
+// THE CREDENTIALS ARE REQUIRED ON EVERY `ssh` CALL, AND THE REFUSAL SAYS SO.
+//
+// This is the rule the whole design turns on - the daemon keeps no account - so a request that forgot
+// them must be told which field is missing rather than being dialled with an empty password and
+// failing as "unable to authenticate".
+func TestSSHRefusesWithoutCredentials(t *testing.T) {
+	d := &Daemon{work: t.TempDir()}
+	for _, c := range []struct {
+		name string
+		req  Request
+	}{
+		{"nothing", Request{Command: protocol.CommandSSH, Text: "id -un"}},
+		{"no password", Request{Command: protocol.CommandSSH, Text: "id -un",
+			SSH: &protocol.SSHCredentials{User: "vmuser"}}},
+		{"no user", Request{Command: protocol.CommandSSH, Text: "id -un",
+			SSH: &protocol.SSHCredentials{Password: "admin1"}}},
+	} {
+		resp := d.handle(c.req)
+		if resp.OK {
+			t.Fatalf("%s: an ssh with no credentials must be refused", c.name)
+		}
+		if !strings.Contains(resp.Error, "ssh.user") && !strings.Contains(resp.Error, "ssh.password") {
+			t.Fatalf("%s: the refusal should name the credentials; got %q", c.name, resp.Error)
+		}
+	}
+}
+
+// A COMMAND THAT NEEDS A MACHINE IS REFUSED WHEN THERE IS NONE, RATHER THAN PANICKING ON A NIL SLOT.
+func TestSSHWithoutAMachineIsRefused(t *testing.T) {
+	d := &Daemon{work: t.TempDir()}
+	resp := d.handle(Request{Command: protocol.CommandSSH, Text: "id -un",
+		SSH: &protocol.SSHCredentials{User: "vmuser", Password: "admin1"}})
+	if resp.OK {
+		t.Fatal("an ssh with no machine must be refused")
+	}
+	if !strings.Contains(resp.Error, "no machine") {
+		t.Fatalf("the refusal should say there is no machine; got %q", resp.Error)
+	}
+}
+
+func TestRecordingNeedsAMachine(t *testing.T) {
+	d := &Daemon{work: t.TempDir()}
+	resp := d.handle(Request{Command: protocol.CommandStartRecording, Path: "run.mp4"})
+	if resp.OK {
+		t.Fatal("a recording with no machine must be refused")
+	}
+	resp = d.handle(Request{Command: protocol.CommandStopRecording})
+	if resp.OK {
+		t.Fatal("stopping a recording that never started must be refused")
+	}
+}
+
+// THE NEW VERBS ARE IN THE REFUSAL'S LIST, so a caller that mistyped one is told which exist.
+func TestTheRefusalListsTheV05Verbs(t *testing.T) {
+	d := &Daemon{work: t.TempDir()}
+	resp := d.handle(Request{Command: "teleport"})
+	for _, want := range []string{"launch", "ssh", "qga", "startrecording", "stoprecording"} {
+		if !strings.Contains(resp.Error, want) {
+			t.Fatalf("the refusal should list %q; got %q", want, resp.Error)
+		}
+	}
+}

@@ -190,6 +190,27 @@ func NewDriver(owner *Daemon, f *walk.File, work, bootDisk string, port int,
 	// its install and a driver that dials with it can no longer disagree. A caller's `--password` still
 	// wins, which is what makes an image with a different account usable.
 	password = sshPassword(password, f)
+	user := ""
+	if f != nil {
+		user = f.SSHUser
+	}
+	var key []byte
+	if f != nil {
+		key = mustKeyFile(f.SSHKeyPath)
+	}
+	return newDriverCore(owner, f, work, bootDisk, port, user, password, key)
+}
+
+// newDriverCore builds a driver from facts rather than from a walkthrough file.
+//
+// IT IS SPLIT OUT FOR `launch`, WHICH HAS NO FILE. A walkthrough used to be the only thing that knew
+// the guest's account (`ssh_user:`) and its key; `launch` takes those from the caller instead, and
+// passing a synthetic File would be a second place those two facts live.
+func newDriverCore(owner *Daemon, f *walk.File, work, bootDisk string, port int,
+	user, password string, key []byte) (run.Driver, func(), error) {
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		return nil, nil, err
+	}
 	d := &Driver{
 		daemon: owner,
 		file:   f,
@@ -234,6 +255,12 @@ func NewDriver(owner *Daemon, f *walk.File, work, bootDisk string, port int,
 	// still exists for anything OUTSIDE the container that wants 172.30.0.1:2222; the engine's own
 	// client simply no longer uses it.
 	_ = port
+	// `user` IS THE CALLER'S WHEN THERE IS ONE, AND A SESSION WITH NO ACCOUNT CANNOT AUTHENTICATE.
+	// `launch` sends it on every call (see SSHCredentials), so the default below is only for a file
+	// that named none - and "vmuser" is the account every disk in this tree was built with.
+	if user == "" {
+		user = "vmuser"
+	}
 	d.sshTarget = guest.Target{
 		// BACK TO THE DNAT ADDRESS, WHICH IS WHAT THE PASSING FORK USES. fork's `target()` is
 		// Host=172.30.0.1, Port=e.SSHPort (2222, the published port) - and fork passes ssh on
@@ -242,9 +269,9 @@ func NewDriver(owner *Daemon, f *walk.File, work, bootDisk string, port int,
 		// is the path that is known to work, so it is restored.
 		Host:     "172.30.0.1",
 		Port:     port,
-		User:     f.SSHUser,
+		User:     user,
 		Password: password,
-		Key:      mustKeyFile(f.SSHKeyPath),
+		Key:      key,
 	}
 	d.ssh = newSSHSession(func() (*guest.Client, error) {
 		return guest.Dial(d.sshTarget, 30*time.Second)
@@ -786,6 +813,7 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 		Incoming:     spec.Incoming,
 		Machine:      spec.Machine,
 		Args:         spec.Args,
+		Verbatim:     spec.Verbatim,
 		Dir:          spec.Dir,
 		Work:         d.work,
 	}
@@ -915,15 +943,25 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 		}
 	}
 
-	args := []string{
-		"-machine", boot.Machine,
-		"-display", "none",
-		"-serial", "file:" + filepath.Join(d.work, "console.log"),
-	}
 	// THE FILE'S ARGUMENTS ARE PASSED THROUGH EXACTLY AS IT WROTE THEM. There is no
 	// substitution: a path is a path, and qemu runs in the work directory, so a walk that
 	// names `disk.qcow2` is naming the file it made.
-	args = append(args, boot.Args...)
+	//
+	// A VERBATIM ARGV - what `launch` sends - IS THE WHOLE COMMAND LINE, so the three arguments
+	// above are NOT added: it already names its own machine, display and serial, and a second
+	// `-machine` is qemu refusing to start with "machine type is already defined". The only
+	// arguments the daemon contributes are the two sockets nobody outside can own.
+	var args []string
+	if boot.Verbatim {
+		args = append([]string(nil), boot.Args...)
+	} else {
+		args = append(args,
+			"-machine", boot.Machine,
+			"-display", "none",
+			"-serial", "file:"+filepath.Join(d.work, "console.log"),
+		)
+		args = append(args, boot.Args...)
+	}
 	args = append(args,
 		"-qmp", "unix:"+qmpPath+",server=on,wait=off",
 		"-vnc", fmt.Sprintf("127.0.0.1:%d", d.vncNumber()),
@@ -1005,7 +1043,13 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 	// arrow keys worked.
 	pointerAbsolute := machine.PointerIsAbsolute(boot.Args)
 	d.mu.Lock()
-	d.bootArgs = append([]string{spec.Machine}, spec.Args...)
+	// A VERBATIM ARGV ALREADY BEGINS WITH ITS OWN `-machine`, so prefixing the (empty) Machine field
+	// would put an empty element in front of it and make `RunningTheSame` disagree with itself.
+	if boot.Verbatim {
+		d.bootArgs = append([]string(nil), spec.Args...)
+	} else {
+		d.bootArgs = append([]string{spec.Machine}, spec.Args...)
+	}
 	d.mu.Unlock()
 	qemu, err := startQemu(cmd, qmpPath, pointerAbsolute, d.dialQMP)
 	if err != nil {

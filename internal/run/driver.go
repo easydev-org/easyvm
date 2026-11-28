@@ -175,6 +175,11 @@ type BootSpec struct {
 	// that conflating them produced. A `disk_gb:` step sets this; a `disk:` step that names a file
 	// from somewhere does not.
 	FreshDisk bool
+	// Verbatim says Args is the WHOLE qemu argv rather than the devices a walk wrote.
+	//
+	// SEE `machine.Boot.Verbatim`: a `launch` from a Python caller sends the complete command line,
+	// and the engine must not add a second `-machine` or `-display` to it.
+	Verbatim bool
 	// NoOverlay says the guest writes STRAIGHT TO THE DISK with no throwaway diff in front of it,
 	// set by `overlay: false` on the file's `boot:` step.
 	//

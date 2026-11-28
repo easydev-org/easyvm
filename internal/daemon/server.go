@@ -190,11 +190,17 @@ const (
 	ownerRun machineOwner = iota
 	// ownerCreate is a sandbox: its machine ends only at `destroy`.
 	ownerCreate
+	// ownerLaunch is a `launch`: the machine ends at `stop` or `destroy`, like a sandbox, but the
+	// name in a refusal says which call kept it. v0.0.5 replaced `run` and `create` with it.
+	ownerLaunch
 )
 
 func (o machineOwner) String() string {
-	if o == ownerCreate {
+	switch o {
+	case ownerCreate:
 		return "a `create` sandbox"
+	case ownerLaunch:
+		return "a `launch` machine"
 	}
 	return "a `run`"
 }
@@ -510,12 +516,25 @@ func (d *Daemon) requestShutdown() {
 // handle answers one request.
 func (d *Daemon) handle(req Request) Response {
 	switch req.Command {
-	case "status":
+	case "status", "state":
 		st := d.snapshot()
 		return Response{OK: true, State: &st}
 
 	case "run":
 		return d.startRun(req)
+
+	// THE v0.0.5 SURFACE. `launch` replaces `run` and `create`; the rest are the operations a Python
+	// walkthrough needs after it, each taking its own credentials.
+	case protocol.CommandLaunch:
+		return d.launch(req)
+	case protocol.CommandSSH:
+		return d.sshOne(req)
+	case protocol.CommandQGA:
+		return d.qgaOne(req)
+	case protocol.CommandStartRecording:
+		return d.startRecording(req)
+	case protocol.CommandStopRecording:
+		return d.stopRecording()
 
 	case protocol.CommandCreate:
 		return d.startSandbox(req)
@@ -529,6 +548,12 @@ func (d *Daemon) handle(req Request) Response {
 		d.stopping = true
 		d.mu.Unlock()
 		if ex == nil {
+			// A `launch` MACHINE HAS NO EXECUTOR TO STOP, so `stop` is `destroy`: close the slot and
+			// wait for the teardown. Without this, a Python caller that failed mid-walkthrough had no
+			// way to release /dev/kvm except the older `destroy` verb.
+			if slot, phase := d.slot(); slot != nil && phase == slotRunning && slot.owner == ownerLaunch {
+				return d.destroySandbox()
+			}
 			return Response{OK: false, Error: "nothing is running"}
 		}
 		ex.StopNow("kill")
@@ -546,7 +571,7 @@ func (d *Daemon) handle(req Request) Response {
 	// machine" rather than failing obscurely - a browser that clicks before a machine exists should
 	// be told that, not shown a QMP connection error.
 	case protocol.CommandScreenshot:
-		return d.screenshot()
+		return d.screenshotTo(req.Path)
 	// A CLICK WITH NO COORDINATES IS REFUSED BY NAME, NOT PERFORMED AT (0, 0).
 	//
 	// MEASURED: `POST /api/click {}` - or a body whose keys were misspelled - used to decode to the
@@ -590,10 +615,17 @@ func (d *Daemon) handle(req Request) Response {
 		if req.Text == "" {
 			return Response{OK: false, Error: "`type` needs `text`"}
 		}
-		// THE PACE IS THE FILE'S, NOT THIS CALLER'S. A typed line in this repository has needed 0.15s
-		// per character since a `$` arrived as nothing on a Windows guest - see internal/keys. A
-		// browser that typed faster would lose characters on exactly the guests that made that
-		// number what it is, and the loss is invisible: the field simply ends up missing a character.
+		// THE PACE IS THE CALLER'S, AND 200 ms IS THE MEASURED DEFAULT.
+		//
+		// IT USED TO BE HARD-CODED AT 150 ms here and 20 ms in the old walk path, and the 20 ms number
+		// dropped and doubled characters: `suddo`, `systeeemctl`, a `;` that closed a command early.
+		// MEASURED over ten runs at 20 ms, fixed at 200 ms in commit 1498417. The number is a
+		// measurement, not a preference, which is why the default stays 200 and a caller that has
+		// measured its own guest can ask for another.
+		gap := 200 * time.Millisecond
+		if req.GapMS > 0 {
+			gap = time.Duration(req.GapMS) * time.Millisecond
+		}
 		// A CHARACTER THE GUEST CANNOT TYPE IS A REFUSAL, NOT A SUCCESSFUL TYPE.
 		//
 		// `Type` returns the runes it could not send, and this call discarded them with `_`. MEASURED
@@ -604,7 +636,7 @@ func (d *Daemon) handle(req Request) Response {
 		// THE MESSAGE NAMES THE RUNES, because "typing failed" sends a reader to the keyboard layout
 		// and "$" sends them to the character.
 		return d.withDriver("type", func(drv *Driver) error {
-			unsupported, err := drv.Type(req.Text, 150*time.Millisecond)
+			unsupported, err := drv.Type(req.Text, gap)
 			if err != nil {
 				return err
 			}
@@ -616,8 +648,9 @@ func (d *Daemon) handle(req Request) Response {
 			return nil
 		})
 	}
-	return Response{OK: false, Error: fmt.Sprintf("%q is not a command; use run, create, status, "+
-		"stop, destroy, shutdown, ping, screenshot, click, double, key or type", req.Command)}
+	return Response{OK: false, Error: fmt.Sprintf("%q is not a command; use launch, ssh, qga, "+
+		"startrecording, stoprecording, run, create, status, stop, destroy, shutdown, ping, "+
+		"screenshot, click, double, key or type", req.Command)}
 }
 
 // startRun begins a walkthrough in the background and returns at once.
@@ -958,10 +991,13 @@ func (d *Daemon) interactiveConn() (*qmp.Conn, error) {
 
 // screenshot writes one frame and answers where it is.
 //
-// THE FILE IS ALREADY PNG, so the path is handed on and nothing is converted: qemu's `screendump`
-// writes the same format a browser draws, and the daemon keeps the frame it captured for a
-// post-mortem instead of a re-encoding of it.
-func (d *Daemon) screenshot() Response {
+// `path` NAMES THE FILE THE DAEMON WRITES, when the caller gives one: the Python client serves the
+// SAME file back with `GET /frame?path=`, so the image it compares against is byte-for-byte the one
+// this call captured. Without it the frame lands in `live/` beside the other captures, which is what
+// a post-mortem reads.
+func (d *Daemon) screenshot() Response { return d.screenshotTo("") }
+
+func (d *Daemon) screenshotTo(path string) Response {
 	conn, err := d.interactiveConn()
 	if err != nil {
 		return Response{OK: false, Error: err.Error()}
@@ -974,9 +1010,25 @@ func (d *Daemon) screenshot() Response {
 	if err != nil {
 		return Response{OK: false, Error: fmt.Sprintf("screenshot: %v", err)}
 	}
+	shot := &Screen{Path: f.Path, Width: f.Width, Height: f.Height}
+	// A CALLER THAT NAMED A PATH GETS THE FRAME COPIED THERE, so the file it reads back is the one
+	// this call captured. A copy failure is reported rather than hidden: the caller asked for a file.
+	if path != "" {
+		dest := path
+		if !filepath.IsAbs(dest) {
+			dest = filepath.Join(d.work, dest)
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err == nil {
+			if err := copyFile(f.Path, dest); err != nil {
+				return Response{OK: false, Error: fmt.Sprintf("writing %s: %v", dest, err)}
+			}
+			shot = &Screen{Path: dest, Width: f.Width, Height: f.Height}
+		} else {
+			return Response{OK: false, Error: err.Error()}
+		}
+	}
 	st := d.snapshot()
-	return Response{OK: true, State: &st,
-		Screen: &Screen{Path: f.Path, Width: f.Width, Height: f.Height}}
+	return Response{OK: true, State: &st, Screen: shot}
 }
 
 // Facts reports the measurements a `wait_until:` step polls, as strings.

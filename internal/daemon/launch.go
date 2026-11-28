@@ -1,0 +1,415 @@
+package daemon
+
+// THE v0.0.5 SURFACE: `launch` AND FRIENDS.
+//
+// = WHAT CHANGED AND WHY ================================================================
+//
+// The engine used to have two entry points, `run` (drive a `.walk` file to its last step) and
+// `create` (boot a machine and keep it). Both read a YAML file, and that file was a second language:
+// its own verbs, its own `when:`/`until:` gates, its own OCR and its own image comparison.
+//
+// v0.0.5 deletes the language. A walkthrough is a Python script in another container; it sends this
+// daemon qemu arguments, clicks, keys, an `ssh` command and its credentials, and every decision
+// (what to wait for, whether a screen matches, how the disk is compressed) lives in that script.
+// The daemon is left with what only the daemon can do:
+//
+//	launch            start qemu from a WHOLE argv the caller wrote
+//	ssh / qga         run one command inside the guest
+//	start/stoprecord  sample the screen and encode the mp4
+//	screenshot/click/type/key   already here, unchanged in spirit
+//
+// = THE ONE CREDENTIAL RULE ============================================================
+//
+// `ssh` TAKES THE USER AND THE PASSWORD ON EVERY CALL. The daemon does not keep one, and the
+// `ssh` endpoint never consults a driver session: it dials, runs, and closes. A daemon that
+// remembered a password would be a daemon that could authenticate a request nobody sent.
+//
+// `launch` MAY carry credentials, and they are used for exactly one thing: the background probe
+// that answers `ssh_ready` in `/api/state`. They are not used to serve an `ssh` request. A caller
+// that omits them gets no probe and polls with real `ssh` calls instead.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/easydev-org/easyvm/internal/guest"
+	"github.com/easydev-org/easyvm/internal/protocol"
+	"github.com/easydev-org/easyvm/internal/run"
+)
+
+// launch boots the machine the caller described and leaves it running.
+//
+// IT DOES NOT WAIT FOR A PROMPT. `launch` returns as soon as qemu published its QMP socket; the
+// caller waits for ssh with `ssh` calls of its own, because a wait with a deadline is control flow
+// and control flow lives in the Python script. `timeout_sec` bounds how long the BOOT may take to
+// produce a live qemu, not how long the guest may take to reach a desktop.
+func (d *Daemon) launch(req Request) Response {
+	if req.Disk == "" {
+		return Response{OK: false, Error: "`launch` needs `disk`: the file the machine boots from"}
+	}
+	if len(req.Args) == 0 {
+		return Response{OK: false, Error: "`launch` needs `args`: the whole qemu argument vector, " +
+			"flat, one element per token. Nothing is derived - a default invented here would be " +
+			"wrong for eight of the nine distributions"}
+	}
+	disk := req.Disk
+	if !filepath.IsAbs(disk) {
+		disk = filepath.Join(d.work, disk)
+	}
+	if fi, err := os.Stat(disk); err != nil {
+		return Response{OK: false, Error: fmt.Sprintf("no disk at %s: %v", disk, err)}
+	} else if fi.IsDir() {
+		return Response{OK: false, Error: fmt.Sprintf("%s is a directory; `disk` must be a file", disk)}
+	}
+
+	slot, err := d.reserve(ownerLaunch)
+	if err != nil {
+		st := d.snapshot()
+		return Response{OK: false, Error: err.Error(), State: &st}
+	}
+
+	// The account, when the caller sent one, is for the probe only - see the file comment.
+	user, password := "", ""
+	if req.SSH != nil {
+		user, password = req.SSH.User, req.SSH.Password
+	}
+	port := 2222
+	if req.SSH != nil && req.SSH.Port > 0 {
+		port = req.SSH.Port
+	}
+
+	drv, closeDriver, err := newDriverCore(d, nil, d.work, disk, port, user, password, nil)
+	if err != nil {
+		d.abandonSlot(slot)
+		return Response{OK: false, Error: fmt.Sprintf("the machine could not be prepared: %v", err)}
+	}
+	concrete, ok := drv.(*Driver)
+	if !ok {
+		closeDriver()
+		d.abandonSlot(slot)
+		return Response{OK: false, Error: "this daemon built a driver it cannot launch"}
+	}
+
+	// THE ARGV IS VERBATIM: the caller named `-machine`, the firmware, the devices and the serial
+	// file. The engine contributes only its own QMP and VNC sockets.
+	overlay := true
+	if req.Overlay != nil {
+		overlay = *req.Overlay
+	}
+	spec := run.BootSpec{
+		Disk:      disk,
+		Args:      req.Args,
+		Verbatim:  true,
+		NoOverlay: !overlay,
+		Dir:       d.work,
+	}
+	if err := concrete.Machine().Boot(spec); err != nil {
+		closeDriver()
+		d.abandonSlot(slot)
+		return Response{OK: false, Error: fmt.Sprintf("boot: %v", err)}
+	}
+
+	if err := d.publish(slot, concrete, closeDriver); err != nil {
+		closeDriver()
+		d.abandonSlot(slot)
+		return Response{OK: false, Error: err.Error()}
+	}
+
+	d.mu.Lock()
+	d.st.Status = "running"
+	d.st.Message = "the machine is up and stays up until `stop`"
+	d.st.Disk = &protocol.DiskState{Path: disk}
+	if t := concrete.SSHTarget(); t.User != "" && t.Port != 0 {
+		d.st.SSH = fmt.Sprintf("%s@%s:%d", t.User, t.Host, t.Port)
+	}
+	st := d.st
+	d.mu.Unlock()
+
+	concrete.Log(fmt.Sprintf("  launched %s", filepath.Base(disk)))
+	return Response{OK: true, State: &st}
+}
+
+// abandonSlot clears a reservation whose boot failed, WITHOUT touching a machine (there is none).
+func (d *Daemon) abandonSlot(slot *machineSlot) {
+	d.mu.Lock()
+	if d.machine == slot {
+		d.machine = nil
+	}
+	d.st.Status = "failed"
+	d.mu.Unlock()
+}
+
+// sshOne runs one command inside the guest WITH THE CALLER'S OWN CREDENTIALS.
+//
+// IT DIALS AND CLOSES ON EVERY CALL. There is no session cache here, and that is deliberate: the
+// requirement is that a password never outlives the request that carried it. The cost is one TCP
+// connect and one authentication per command; a script that runs a hundred commands pays a hundred
+// authentications, which is a few seconds in total and removes a whole class of stale-state bugs.
+func (d *Daemon) sshOne(req Request) Response {
+	if req.Text == "" {
+		return Response{OK: false, Error: "`ssh` needs `text`: the command to run in the guest"}
+	}
+	if req.SSH == nil || req.SSH.User == "" || req.SSH.Password == "" {
+		return Response{OK: false, Error: "`ssh` needs `ssh.user` and `ssh.password` on every call; " +
+			"the daemon does not keep an account"}
+	}
+	if _, err := d.runningMachine(); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	port := req.SSH.Port
+	if port <= 0 {
+		port = 2222
+	}
+	target := guest.Target{Host: "172.30.0.1", Port: port, User: req.SSH.User,
+		Password: req.SSH.Password}
+	timeout := 120 * time.Second
+	if req.TimeoutSec > 0 {
+		timeout = time.Duration(req.TimeoutSec) * time.Second
+	}
+	client, err := guest.Dial(target, 30*time.Second)
+	if err != nil {
+		return Response{OK: false, Error: fmt.Sprintf("ssh %s@%s:%d: %v", target.User, target.Host,
+			target.Port, err)}
+	}
+	defer client.Close()
+	res, err := client.Run(req.Text, timeout)
+	if err != nil {
+		return Response{OK: false, Error: err.Error(), Output: res.Combined(), Status: res.Status}
+	}
+	// A NON-ZERO STATUS IS AN ANSWER, NOT A REFUSAL. The caller gets `ok: true` with the status,
+	// because "the command exited 100" is something a script decides about.
+	return Response{OK: true, Output: res.Combined(), Status: res.Status}
+}
+
+// qgaOne runs one guest-agent command. `text` is the agent's command name followed by arguments.
+//
+// The guest agent speaks JSON and this endpoint is for the cases ssh cannot reach; keeping the
+// shape minimal is honest: we support `ping`, `info` and `exec`, which are the three the pipeline
+// uses.
+func (d *Daemon) qgaOne(req Request) Response {
+	if req.Text == "" {
+		return Response{OK: false, Error: "`qga` needs `text`, e.g. `ping` or `exec id -un`"}
+	}
+	if _, err := d.runningMachine(); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	sock := filepath.Join(d.work, "qga.sock")
+	fields := strings.Fields(req.Text)
+	switch fields[0] {
+	case "ping":
+		if err := qgaPing(sock); err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("qga ping: %v", err)}
+		}
+		return Response{OK: true, Output: "ok\n"}
+	case "info":
+		out, err := qgaInfo(sock)
+		if err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("qga info: %v", err)}
+		}
+		return Response{OK: true, Output: out}
+	case "exec":
+		if len(fields) < 2 {
+			return Response{OK: false, Error: "`qga exec` needs a command line"}
+		}
+		code, out, err := qgaExec(sock, fields[1:], 120*time.Second)
+		if err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("qga exec: %v", err)}
+		}
+		return Response{OK: true, Output: out, Status: code}
+	}
+	return Response{OK: false, Error: fmt.Sprintf("`qga` does not know %q; it knows ping, info and "+
+		"exec", fields[0])}
+}
+
+// runningMachine refuses a request that needs a machine, naming the slot's own phase.
+func (d *Daemon) runningMachine() (*machineSlot, error) {
+	slot, phase := d.slot()
+	if slot == nil || phase == slotAbsent {
+		return nil, fmt.Errorf("no machine is running")
+	}
+	if phase != slotRunning || slot.driver == nil {
+		return nil, fmt.Errorf("the machine is %s; retry in a moment", phase)
+	}
+	return slot, nil
+}
+
+// --- the recording ---------------------------------------------------------------------
+
+// recording is one mp4 being written from frames sampled off the live machine.
+//
+// SAMPLING IS THE DAEMON'S JOB and it is here rather than in Python for one reason: a screenshot a
+// second has to come from the same QMP connection that owns the machine, and a client polling
+// `screenshot` would compete with its own clicks for that connection. The frames are staged and
+// encoded when the recording stops, so a failed walk still leaves the pictures it captured.
+type recording struct {
+	mu      sync.Mutex
+	path    string
+	width   int
+	height  int
+	stop    chan struct{}
+	done    chan struct{}
+	frames  int
+	missed  int
+	started time.Time
+	err     error
+}
+
+var (
+	recordMu   sync.Mutex
+	recordLive *recording
+)
+
+func (d *Daemon) startRecording(req Request) Response {
+	if req.Path == "" {
+		return Response{OK: false, Error: "`startrecording` needs `path`: where the mp4 goes"}
+	}
+	slot, err := d.runningMachine()
+	if err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	drv, ok := slot.driver.(*Driver)
+	if !ok {
+		return Response{OK: false, Error: "this daemon built a driver it cannot record"}
+	}
+
+	recordMu.Lock()
+	defer recordMu.Unlock()
+	if recordLive != nil {
+		return Response{OK: false, Error: "a recording is already running; `stoprecording` first"}
+	}
+	path := req.Path
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(d.work, path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	r := &recording{path: path, stop: make(chan struct{}), done: make(chan struct{}),
+		started: time.Now()}
+	recordLive = r
+	go r.run(drv, req.FPS)
+	return Response{OK: true}
+}
+
+func (d *Daemon) stopRecording() Response {
+	recordMu.Lock()
+	r := recordLive
+	recordLive = nil
+	recordMu.Unlock()
+	if r == nil {
+		return Response{OK: false, Error: "no recording is running"}
+	}
+	close(r.stop)
+	<-r.done
+	if r.err != nil {
+		return Response{OK: false, Error: r.err.Error()}
+	}
+	secs := time.Since(r.started).Seconds()
+	r.mu.Lock()
+	frames := r.frames
+	r.mu.Unlock()
+	return Response{OK: true, Recording: &protocol.Recording{Path: r.path, Frames: frames,
+		Seconds: secs}}
+}
+
+func (r *recording) run(drv *Driver, fps int) {
+	defer close(r.done)
+	if fps <= 0 {
+		fps = 1
+	}
+	// THE FIRST FRAME SETS THE SIZE, because ffmpeg fixes the stream size at the first file it reads
+	// and qemu draws 640x480 at the firmware then 1920x1080 at the desktop. The scale/pad filter
+	// below normalises every later frame into that size instead of the other way round.
+	first, err := drv.Frame()
+	if err != nil {
+		r.err = fmt.Errorf("the first frame could not be captured: %v", err)
+		return
+	}
+	w, h := first.Size()
+	if w <= 0 || h <= 0 {
+		w, h = 1920, 1080
+	}
+	r.mu.Lock()
+	r.width, r.height = w, h
+	r.frames = 1
+	r.mu.Unlock()
+
+	frames := []string{first.Path()}
+	ticker := time.NewTicker(time.Duration(1000/fps) * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.stop:
+			r.encode(frames)
+			return
+		case <-ticker.C:
+			f, err := drv.Frame()
+			if err != nil {
+				r.mu.Lock()
+				r.missed++
+				r.mu.Unlock()
+				continue
+			}
+			frames = append(frames, f.Path())
+			r.mu.Lock()
+			r.frames = len(frames)
+			r.mu.Unlock()
+		}
+	}
+}
+
+// encode writes the mp4, staging every frame as one uniform size first.
+//
+// THE STAGING IS THE SAME MEASUREMENT THE OLD ENGINE MADE: image2 takes its stream size from the
+// first file it reads, so a 640x480 boot menu followed by 1920x1080 desktops produces a 640x480
+// video unless every frame is normalised before the encoder sees it.
+func (r *recording) encode(frames []string) {
+	stage := filepath.Join(filepath.Dir(r.path), "rec-frames")
+	defer os.RemoveAll(stage)
+	if err := os.MkdirAll(stage, 0o755); err != nil {
+		r.err = err
+		return
+	}
+	w, h := r.width, r.height
+	n := 0
+	for _, src := range frames {
+		dst := filepath.Join(stage, fmt.Sprintf("frame-%04d.jpg", n))
+		cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+			"-i", src,
+			"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,"+
+				"pad=%d:%d:(ow-iw)/2:(oh-ih)/2", w, h, w, h),
+			"-q:v", "4", dst)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			fmt.Printf("  recording: could not convert %s: %s\n", filepath.Base(src),
+				firstLine(string(out)))
+			continue
+		}
+		n++
+	}
+	if n == 0 {
+		r.err = fmt.Errorf("no frame could be converted, so there is no video")
+		return
+	}
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+		"-framerate", "1", "-start_number", "0",
+		"-i", filepath.Join(stage, "frame-%04d.jpg"),
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-movflags", "+faststart", r.path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		r.err = fmt.Errorf("ffmpeg: %v (%s)", err, firstLine(string(out)))
+		return
+	}
+	fmt.Printf("  recording: %d frame(s) -> %s\n", n, r.path)
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}

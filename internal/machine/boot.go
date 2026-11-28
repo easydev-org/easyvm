@@ -71,6 +71,15 @@ type Boot struct {
 	Machine string
 	// Args are the qemu arguments the step wrote, in order, as `-flag value` pairs.
 	Args []string
+	// Verbatim says Args is the WHOLE argv, not the part a walkthrough writes.
+	//
+	// IT EXISTS FOR `launch`, WHICH TAKES THE FULL COMMAND LINE FROM A PYTHON CALLER. A walk wrote
+	// its devices and let the engine add `-machine`, `-display none` and the serial file; a caller
+	// that sends the whole vector already has those, and adding them again would give qemu two
+	// `-machine` values. So `Verbatim` says: pass Args through and contribute only the sockets the
+	// daemon itself has to own (`-qmp` and `-vnc`), because nobody outside can drive a machine over a
+	// socket it was not told about.
+	Verbatim bool
 	// Dir is the step's `dir:`.
 	Dir string
 	// Work is the run's working directory.
@@ -99,7 +108,9 @@ type Boot struct {
 
 // Validate refuses a boot that cannot work, before qemu is started.
 func (b Boot) Validate() error {
-	if b.Machine == "" {
+	// A VERBATIM ARGV CARRIES ITS OWN `-machine`, so requiring the field here would refuse a launch
+	// that named the machine in the only place it has - the argument list.
+	if b.Machine == "" && !b.Verbatim {
 		return fmt.Errorf("booting needs `machine:` - the qemu `-machine` value, as in " +
 			"`machine: \"q35,accel=kvm,vmport=off\"`")
 	}

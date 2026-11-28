@@ -184,6 +184,31 @@ type Request struct {
 	Y    *int   `json:"y,omitempty"`
 	Key  string `json:"key,omitempty"`
 	Text string `json:"text,omitempty"`
+
+	// --- the v0.0.5 surface -------------------------------------------------------------------
+	//
+	// Disk and Args are `launch`: WHERE the machine boots from and the WHOLE qemu argument vector,
+	// flat, one element per token. Nothing is derived from them - `-m`, `-smp`, the firmware and the
+	// NIC model were each measured on a real guest, and a default invented here would be wrong for
+	// eight of the nine distributions.
+	Disk string   `json:"disk,omitempty"`
+	Args []string `json:"args,omitempty"`
+	// Overlay puts a throwaway qcow2 diff in front of Disk. Absent means yes: a write straight to a
+	// published disk cannot be undone.
+	Overlay *bool `json:"overlay,omitempty"`
+	// TimeoutSec bounds the boot wait.
+	TimeoutSec int `json:"timeout_sec,omitempty"`
+
+	// SSH is WHO TO LOG IN AS, sent on every `ssh` call. See SSHCredentials for why it is not kept.
+	SSH *SSHCredentials `json:"ssh,omitempty"`
+
+	// Path and FPS are the recording's: where the mp4 goes and how often a frame is taken.
+	Path string `json:"path,omitempty"`
+	FPS  int    `json:"fps,omitempty"`
+
+	// GapMS is the per-character pause for `type`. 0 means the caller said nothing and the
+	// measured default applies.
+	GapMS int `json:"gap_ms,omitempty"`
 }
 
 type Response struct {
@@ -198,6 +223,24 @@ type Response struct {
 	// and a JSON document carrying it as base64 would be a third larger on every poll. The HTTP layer
 	// reads the file and answers with the bytes; this only says which file.
 	Screen *Screen `json:"screen,omitempty"`
+
+	// Output and Status are what a command INSIDE the guest answered, for `ssh` and `qga`.
+	//
+	// THE EXIT STATUS IS PART OF THE ANSWER. A step that ran `apt-get install` and got 100 from dpkg
+	// has to be able to say so; a client that only sees the text has to parse it, which is what the
+	// old engine did not do and why a failed install read as success.
+	Output string `json:"output,omitempty"`
+	Status int    `json:"status,omitempty"`
+
+	// Recording is the mp4 a `stoprecording` closed.
+	Recording *Recording `json:"recording,omitempty"`
+}
+
+// Recording is one encoded video.
+type Recording struct {
+	Path    string  `json:"path"`
+	Frames  int     `json:"frames"`
+	Seconds float64 `json:"seconds"`
 }
 
 // Screen is one captured frame.
@@ -238,4 +281,36 @@ const (
 	CommandCreate = "create"
 	// CommandDestroy stops the machine and its daemon, and is the only ending a sandbox has.
 	CommandDestroy = "destroy"
+
+	// THE v0.0.5 SURFACE. `launch` replaces `run` and `create`: it takes the whole qemu argv from
+	// the caller, so the engine derives nothing and the walkthrough language is gone. The rest are
+	// the same operations the interactive surface already had, plus the two the guest needs.
+	//
+	//	launch           disk, args, ssh?, overlay?, timeout_sec?
+	//	ssh              text, user, password, port?      -> status, output
+	//	qga              text                             -> status, output
+	//	startrecording   path, fps?
+	//	stoprecording    -                                -> recording{path, frames, seconds}
+	CommandLaunch         = "launch"
+	CommandSSH            = "ssh"
+	CommandQGA            = "qga"
+	CommandStartRecording = "startrecording"
+	CommandStopRecording  = "stoprecording"
 )
+
+// SSHCredentials is WHO TO LOG IN AS, AND IT IS SENT ON EVERY CALL RATHER THAN REMEMBERED.
+//
+// IT WAS A FIELD OF THE DRIVER, set once from the walk's `ssh_user:` and the `--password` flag, so
+// the daemon held one account for the life of the machine. Two things broke that: the walkthrough
+// language is gone, so there is no `ssh_user:` to read; and a stage that needs `root` after using
+// `vmuser` had no way to say so.
+//
+// KEEPING IT STATELESS IS ALSO THE SAFER SHAPE: a daemon that remembers a password is a daemon that
+// can authenticate a request nobody sent.
+type SSHCredentials struct {
+	User     string `json:"user"`
+	Password string `json:"password"`
+	// Port is the FORWARDED port on the host, 2222 by default. The guest's sshd listens on 22; the
+	// published port exists for anything outside the container.
+	Port int `json:"port,omitempty"`
+}
