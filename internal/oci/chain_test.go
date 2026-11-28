@@ -304,6 +304,13 @@ func TestEveryRegistryActionIsGivenAToken(t *testing.T) {
 		}
 		lines := strings.Split(string(body), "\n")
 		for i, line := range lines {
+			// A COMMENT IS NOT A USE. MEASURED: the first version of this test counted the line
+			// `# ... \`easyactions/log-stream\` publishes the newest 60k characters` in
+			// stage-python.yml as an action call and failed on it - the action ITSELF was three lines
+			// below with its token. A test that reads prose as code fails for the prose.
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
 			for _, action := range needsToken {
 				if !strings.Contains(line, "easyactions/"+action) {
 					continue
