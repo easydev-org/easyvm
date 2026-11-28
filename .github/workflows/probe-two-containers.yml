@@ -31,21 +31,39 @@ jobs:
       image: debian:trixie-slim
     services:
       peer:
-        image: python:3.13-slim
+        # THE IMAGE'S OWN ENTRYPOINT IS THE SERVER, because `options:` cannot pass a command.
+        # nginx serves a directory over HTTP with no arguments at all, which is exactly the shape a
+        # service needs here.
+        image: nginx:alpine
         volumes:
           # THE HOST PATH FORM. This line is the whole question.
-          - ${{ github.workspace }}:/shared
+          # nginx serves /usr/share/nginx/html, so the host directory is mounted there.
+          - ${{ github.workspace }}:/usr/share/nginx/html:ro
         ports:
-          - 8080:8080
+          - 80:80
         # `services:` HAS NO `command:` KEY, AND THAT IS A REAL CONSTRAINT rather than a detail.
         # The only lever is `options:`, which becomes docker's own flags - so the entrypoint is
         # replaced and the arguments ride along here. This is worth measuring now because the
         # pyclient service will need exactly this shape: an image whose default command is not the
         # one we want to run.
-        options: >-
-          --entrypoint /bin/sh
-          -c
-          'python3 -m http.server 8080 --directory /shared'
+        # NO `options:` AT ALL, AND THAT IS THE MEASURED ANSWER.
+        #
+        # The first version tried to pass a command here:
+        #
+        #	options: --entrypoint /bin/sh -c 'python3 -m http.server 8080 --directory /shared'
+        #
+        # and Actions handed docker
+        #
+        #	--entrypoint /bin/sh -c 'python3 -m http.server 8080 --directory /shared'
+        #
+        # so docker read `-c` as its own `--cpu-shares`:
+        #
+        #	invalid argument "'python3" for "-c, --cpu-shares" flag
+        #
+        # `options:` becomes docker flags, not a shell, and there is no quoting layer to hide
+        # behind. A service therefore runs WHATEVER THE IMAGE SAYS, which for v0.0.5 means the
+        # pyclient image carries its own entrypoint - the same conclusion the daemon image already
+        # lives by.
 
     steps:
       - name: the job writes a file into its workspace
@@ -63,15 +81,15 @@ jobs:
           # service is looking at the same bytes the job wrote - which means the volumes line used
           # the right form. If it is a 404, the two containers have different directories.
           for i in $(seq 1 30); do
-            if body=$(curl -fsS --max-time 2 http://127.0.0.1:8080/from-job.txt 2>/dev/null); then
+            if body=$(curl -fsS --max-time 2 http://127.0.0.1:80/from-job.txt 2>/dev/null); then
               echo "the service answered: $body"
               [ "$body" = "written-by-the-job" ] && echo "SHARED_DIRECTORY_IS_THE_SAME" && exit 0
               echo "::error::the service served different bytes"; exit 1
             fi
             sleep 2
           done
-          echo "::error::the service never answered on 127.0.0.1:8080"
-          curl -v --max-time 3 http://peer:8080/from-job.txt 2>&1 | tail -5 || true
+          echo "::error::the service never answered on 127.0.0.1:80"
+          curl -v --max-time 3 http://peer:80/from-job.txt 2>&1 | tail -5 || true
           exit 1
 
       - name: and can the job write a file the service will see?
@@ -79,6 +97,6 @@ jobs:
           set -eu
           echo "written-by-the-job-2" > "$GITHUB_WORKSPACE/from-job-2.txt"
           sleep 1
-          body=$(curl -fsS --max-time 5 http://127.0.0.1:8080/from-job-2.txt)
+          body=$(curl -fsS --max-time 5 http://127.0.0.1:80/from-job-2.txt)
           echo "the service answered: $body"
           [ "$body" = "written-by-the-job-2" ] && echo "BOTH_DIRECTIONS_OK"
