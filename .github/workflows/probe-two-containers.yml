@@ -1,0 +1,84 @@
+name: probe-two-containers
+
+# CAN A JOB RUN TWO CONTAINERS, SHARE ONE DIRECTORY, AND TALK OVER HTTP?
+#
+# Before any of v0.0.5 is written. A GitHub Actions job has ONE `container:`; `services:` containers
+# are siblings of it, not children. That means the daemon and the pyclient cannot both be
+# `container:`, and three things decide which one goes where:
+#
+#   1. A SERVICE CANNOT HAVE /dev/kvm. `services:` has no `options: --device` equivalent that grants
+#      a device, so the DAEMON must be the `container:` and the pyclient the service. This probe
+#      does not need KVM and does not test for it; it is stated here because it is the reason for
+#      the arrangement.
+#
+#   2. DOES A SERVICE SEE THE SAME DIRECTORY? The service's `volumes:` take HOST paths, while
+#      `${{ github.workspace }}` inside a container job is a MOUNT path. If those disagree, a shared
+#      /work silently becomes two directories.
+#
+#   3. CAN THE JOB REACH THE SERVICE OVER HTTP? That is how the pyclient will be driven.
+#
+# THE SERVICE IS A ONE-LINE HTTP SERVER so both 2 and 3 are answered in a single request: it serves
+# /shared over :8080, and the job asks it for the file it just wrote.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container:
+      image: debian:trixie-slim
+    services:
+      peer:
+        image: python:3.13-slim
+        volumes:
+          # THE HOST PATH FORM. This line is the whole question.
+          - ${{ github.workspace }}:/shared
+        ports:
+          - 8080:8080
+        # `services:` HAS NO `command:` KEY, AND THAT IS A REAL CONSTRAINT rather than a detail.
+        # The only lever is `options:`, which becomes docker's own flags - so the entrypoint is
+        # replaced and the arguments ride along here. This is worth measuring now because the
+        # pyclient service will need exactly this shape: an image whose default command is not the
+        # one we want to run.
+        options: >-
+          --entrypoint /bin/sh
+          -c
+          'python3 -m http.server 8080 --directory /shared'
+
+    steps:
+      - name: the job writes a file into its workspace
+        run: |
+          set -eu
+          echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
+          mkdir -p "$GITHUB_WORKSPACE"
+          echo "written-by-the-job" > "$GITHUB_WORKSPACE/from-job.txt"
+          ls -la "$GITHUB_WORKSPACE" | head
+
+      - name: does the service serve that same directory over HTTP?
+        run: |
+          set -eu
+          # THE ONE REQUEST THAT ANSWERS BOTH QUESTIONS. If the body is `written-by-the-job`, the
+          # service is looking at the same bytes the job wrote - which means the volumes line used
+          # the right form. If it is a 404, the two containers have different directories.
+          for i in $(seq 1 30); do
+            if body=$(curl -fsS --max-time 2 http://127.0.0.1:8080/from-job.txt 2>/dev/null); then
+              echo "the service answered: $body"
+              [ "$body" = "written-by-the-job" ] && echo "SHARED_DIRECTORY_IS_THE_SAME" && exit 0
+              echo "::error::the service served different bytes"; exit 1
+            fi
+            sleep 2
+          done
+          echo "::error::the service never answered on 127.0.0.1:8080"
+          curl -v --max-time 3 http://peer:8080/from-job.txt 2>&1 | tail -5 || true
+          exit 1
+
+      - name: and can the job write a file the service will see?
+        run: |
+          set -eu
+          echo "written-by-the-job-2" > "$GITHUB_WORKSPACE/from-job-2.txt"
+          sleep 1
+          body=$(curl -fsS --max-time 5 http://127.0.0.1:8080/from-job-2.txt)
+          echo "the service answered: $body"
+          [ "$body" = "written-by-the-job-2" ] && echo "BOTH_DIRECTIONS_OK"
