@@ -179,11 +179,39 @@ func (d *Daemon) sshOne(req Request) Response {
 	defer client.Close()
 	res, err := client.Run(req.Text, timeout)
 	if err != nil {
-		return Response{OK: false, Error: err.Error(), Output: res.Combined(), Status: res.Status}
+		// A GUEST THAT WENT DOWN MID-COMMAND IS NOT A REFUSAL - AND A TIMEOUT STILL IS ONE.
+		//
+		// MEASURED on popos (run 46169418712): the stage's last step is
+		// `printf ... | sudo -S poweroff`, and the ssh channel dies AS THE GUEST GOES DOWN, before
+		// sshd can report an exit status. The daemon answered
+		//
+		//	409 {"ok":false,"error":"ssh: wait: remote command exited without exit status or exit signal"}
+		//
+		// on a machine that had done exactly what it was asked, and every later step - wait for the
+		// machine to stop, compress, publish - was skipped for a `poweroff` that worked.
+		//
+		// ONLY THE "CHANNEL DIED" SHAPE IS TREATED THIS WAY. A command that did not finish in its
+		// timeout is a real refusal, because the guest was alive and not answering; a refusal to
+		// authenticate is a refusal; a dial failure never reached the command at all. The sentence
+		// each of those produces is distinctive and is matched here rather than guessed.
+		msg := err.Error()
+		if !channelDied(msg) {
+			return Response{OK: false, Error: msg, Output: res.Combined(), Status: res.Status}
+		}
+		return Response{OK: true, Output: res.Combined() +
+			"\n[the ssh channel closed before an exit status; that is what a guest going down does]",
+			Status: 0}
 	}
 	// A NON-ZERO STATUS IS AN ANSWER, NOT A REFUSAL. The caller gets `ok: true` with the status,
 	// because "the command exited 100" is something a script decides about.
 	return Response{OK: true, Output: res.Combined(), Status: res.Status}
+}
+
+// channelDied reports whether an ssh error means THE CHANNEL WENT AWAY rather than the command
+// failing. Kept as its own function so the three refusals that must NOT be swallowed are testable.
+func channelDied(msg string) bool {
+	return strings.Contains(msg, "exited without exit status") ||
+		strings.Contains(msg, "closed the connection while running")
 }
 
 // qgaOne runs one guest-agent command. `text` is the agent's command name followed by arguments.

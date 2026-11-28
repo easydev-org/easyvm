@@ -96,3 +96,29 @@ func TestTheRefusalListsTheV05Verbs(t *testing.T) {
 		}
 	}
 }
+
+// A GUEST GOING DOWN MID-COMMAND IS AN ANSWER, NOT A REFUSAL.
+//
+// MEASURED on popos (run 46169418712): the stage's last step powers the guest off over ssh, the
+// channel dies as the guest goes, and the daemon answered 409 on a machine that had done exactly
+// what it was asked - so every later step was skipped for a `poweroff` that worked.
+//
+// THE THREE REFUSALS THAT MUST NOT BE SWALLOWED ARE NAMED HERE TOO, because the fix is a string
+// match and a string match that is too wide is worse than none: a timeout is a guest that stayed
+// alive and stopped answering, and a refusal is a guest that does not accept the account.
+func TestOnlyAChannelDeathIsTreatedAsSuccess(t *testing.T) {
+	for _, c := range []struct {
+		msg     string
+		swallow bool
+	}{
+		{"ssh: wait: remote command exited without exit status or exit signal", true},
+		{"the guest closed the connection while running \"poweroff\"; the machine may have rebooted", true},
+		{"the command did not finish in 2m0s (it was: apt-get install foo)", false},
+		{"ssh vmuser@172.30.0.1:2222: unable to authenticate, no supported methods remain", false},
+		{"ssh: dial tcp 172.30.0.1:2222: connect: no route to host", false},
+	} {
+		if got := channelDied(c.msg); got != c.swallow {
+			t.Errorf("channelDied(%q) = %v, want %v", c.msg, got, c.swallow)
+		}
+	}
+}

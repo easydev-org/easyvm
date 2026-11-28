@@ -239,17 +239,23 @@ jobs:
           qemu-img info "$disk" | grep -E 'virtual size|disk size'
 
       - name: run the walkthrough
-        # THE SCRIPT IS THE STAGE. `easyvm-run` waits for the daemon, imports the file, calls `run`,
-        # and STOPS THE MACHINE EVEN WHEN THE SCRIPT RAISED - a machine that outlived its script
-        # would hold /dev/kvm and the next leg would find the slot taken.
+        # THE SCRIPT IS THE STAGE, AND IT IS RUN BY THE ASYNC RUNNER.
         #
-        # `--work` AND `--daemon-work` ARE THE TWO NAMES. The script and qemu-img use the first; the
-        # payloads it sends name the second.
+        # `easyvm-run-async` exists because a budget has to be a REAL deadline. A synchronous wait
+        # written as `for ... sleep()` bounds only the pauses: a request that connects and then
+        # stalls sits in `recv` for its own timeout, so the loop overruns by that much. The async
+        # runner gives every phase `asyncio.timeout`, which cancels the body where it stands.
+        # MEASURED by `tests/test_budget.py`: a 2 s budget around a request to a 30 s stall
+        # finishes in 2.00 s.
+        #
+        # AND IT FINALISES ON ANY EXIT - a `StepTimeout`, a raised error, Ctrl-C - in this order:
+        # stop the recording (the daemon encodes the mp4), stop the machine (releases /dev/kvm).
+        # A leg that overruns therefore costs its budget and still leaves its video and a free KVM.
         run: |
           set -eu
           script="$WORK/${{ matrix.script }}"
           [ -f "$script" ] || { echo "::error::no walkthrough at $script"; exit 1; }
-          easyvm-run "$script" \
+          easyvm-run-async "$script" \
             --work "$WORK" \
             --daemon-work "$DAEMON_WORK" \
             --daemon http://daemon:8080 \
