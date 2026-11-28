@@ -948,18 +948,37 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 	// substitution: a path is a path, and qemu runs in the work directory, so a walk that
 	// names `disk.qcow2` is naming the file it made.
 	//
-	// A VERBATIM ARGV - what `launch` sends - IS THE WHOLE COMMAND LINE, so the three arguments
-	// above are NOT added: it already names its own machine, display and serial, and a second
-	// `-machine` is qemu refusing to start with "machine type is already defined". The only
-	// arguments the daemon contributes are the two sockets nobody outside can own.
+	// A VERBATIM ARGV - what `launch` sends - IS THE WHOLE COMMAND LINE, so `-machine` and
+	// `-display` are NOT added: it names its own, and a second `-machine` is qemu refusing to start
+	// with "machine type is already defined".
+	//
+	// `-serial` IS DIFFERENT: IT IS THE DAEMON'S OWN CONTRACT, AND `Verbatim` MUST NOT DROP IT.
+	//
+	// `/api/state` PROMISES THAT `<work>/console.log` HOLDS THE GUEST'S SERIAL OUTPUT - it reports
+	// its byte count and how long it has been idle, which is how a caller tells a boot in progress
+	// from a boot that stalled. `run.ConsolePath` is where that filename lives. So the daemon owns
+	// it, and a caller's vector cannot remove the channel the daemon itself advertises.
+	//
+	// MEASURED, and it cost a leg: with `-serial` left to the caller, a `launch` whose vector named
+	// only devices started qemu on the right machine, with KVM, and the guest booted to OpenRC - and
+	// every wait on `<work>/console.log` read `(no console yet)` because nothing had opened the file.
+	// The walk's `-chardev socket,id=qga0` + `-device isa-serial,chardev=qga0` is the GUEST AGENT's
+	// port, not this one.
+	//
+	// AND A CALLER THAT NAMED ITS OWN `-serial` KEEPS IT: only a vector with none gets this one. That
+	// keeps the door open for a guest that needs two serial ports, which is a real configuration and
+	// not one to forbid.
 	var args []string
 	if boot.Verbatim {
 		args = append([]string(nil), boot.Args...)
+		if !hasSerial(args) {
+			args = append(args, "-serial", "file:"+run.ConsolePath(d.work))
+		}
 	} else {
 		args = append(args,
 			"-machine", boot.Machine,
 			"-display", "none",
-			"-serial", "file:"+filepath.Join(d.work, "console.log"),
+			"-serial", "file:"+run.ConsolePath(d.work),
 		)
 		args = append(args, boot.Args...)
 	}
@@ -1112,6 +1131,20 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 	d.logf(fmt.Sprintf("  qemu is up (pid %d); one QMP client on %s", cmd.Process.Pid,
 		filepath.Base(qmpPath)))
 	return nil
+}
+
+// hasSerial reports whether an argv already sends the guest's serial output somewhere.
+//
+// IT MATCHES `-serial` EXACTLY, not `-chardev ... -device isa-serial`: those are a serial PORT for
+// the guest agent (a socket a QGA client talks to), which is a different channel from the console log
+// the daemon advertises. A vector with both is legal and this leaves it alone.
+func hasSerial(args []string) bool {
+	for _, a := range args {
+		if a == "-serial" {
+			return true
+		}
+	}
+	return false
 }
 
 // MachineBusy is what a second boot is refused with.

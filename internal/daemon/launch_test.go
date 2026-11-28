@@ -122,3 +122,33 @@ func TestOnlyAChannelDeathIsTreatedAsSuccess(t *testing.T) {
 		}
 	}
 }
+
+// THE DAEMON OWNS `-serial`, AND `Verbatim` MUST NOT DROP IT.
+//
+// `/api/state` promises that `<work>/console.log` holds the guest's serial output - it reports the
+// byte count and the idle time, which is how a caller tells a boot in progress from a boot that
+// stalled. A caller's vector naming only devices cannot remove the channel the daemon advertises.
+//
+// MEASURED: a leg whose vector had no `-serial` started qemu on the right machine, with KVM, booted
+// the guest to OpenRC, and every wait on `console.log` read `(no console yet)` because nothing had
+// opened the file.
+func TestHasSerialDistinguishesTheConsoleFromTheAgentPort(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"no serial at all", []string{"-m", "768", "-kernel", "vmlinuz"}, false},
+		{"the console is named", []string{"-serial", "file:console.log"}, true},
+		// THE GUEST AGENT'S PORT IS NOT THIS CHANNEL. A vector with it and nothing else still gets the
+		// daemon's `-serial`, because a QGA socket is not a console log.
+		{"only the agent's port", []string{"-chardev", "socket,id=qga0,path=qga.sock",
+			"-device", "isa-serial,chardev=qga0"}, false},
+		{"both", []string{"-chardev", "socket,id=qga0,path=qga.sock",
+			"-device", "isa-serial,chardev=qga0", "-serial", "file:mine.log"}, true},
+	} {
+		if got := hasSerial(c.args); got != c.want {
+			t.Errorf("%s: hasSerial(%v) = %v, want %v", c.name, c.args, got, c.want)
+		}
+	}
+}
