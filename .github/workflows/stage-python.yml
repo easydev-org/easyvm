@@ -135,6 +135,10 @@ jobs:
       EASYVM_DAEMON: http://daemon:8080
       EASYVM_WORK: ${{ github.workspace }}
       EASYVM_DAEMON_WORK: /work
+      # A `uses:` STEP CANNOT TAKE `env:`, and the prepare action is one - so the two variables its
+      # `run:` reads are here, at job level, where an action's shell still inherits them.
+      EASYVM_PUBLISH_REPOSITORY: ${{ inputs.publish_repository || github.repository }}
+      EASYVM_ASSETS_REPOSITORY: ${{ inputs.disks_repository }}
     steps:
       - uses: actions/checkout@v4
         # IT RUNS IN THIS IMAGE EVEN THOUGH THERE IS NO NODE IN IT, AND THAT WAS MEASURED RATHER
@@ -165,6 +169,10 @@ jobs:
           ls -ld "$WORK"
 
       - name: prepare - build this leg's files and publish each to its own tag
+        # STREAMED TO A CHECK RUN, so a ten-minute `apk` + `mke2fs` build is watchable while it runs.
+        # A step's own Actions log is unreadable until the step ENDS, and "which file is it on" is the
+        # one question an in-progress build has. `easyactions/log-stream` publishes the newest 60k
+        # characters to a check run every ten seconds.
         # THE ONLY STAGE THAT TALKS TO UPSTREAM. Every other step reads ghcr, and this is where the
         # bytes come from. A leg that sets `prepare` runs a plain `python3` - NOT the machine runner,
         # because a rootfs is built with `chroot`, `apk` and `mke2fs -d` on a directory and a daemon
@@ -176,16 +184,21 @@ jobs:
         # `easyvm.assets.push_many` runs them with `gather`, and the kernel's 12 MiB does not wait
         # behind the disk's 70.
         if: matrix.prepare
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          EASYVM_PUBLISH_REPOSITORY: ${{ inputs.publish_repository || github.repository }}
-        run: |
-          set -eu
-          script="$WORK/${{ matrix.prepare }}"
-          [ -f "$script" ] || { echo "::error::no prepare script at $script"; exit 1; }
-          echo "=== prepare: ${{ matrix.prepare }}"
-          python3 "$script" --work "$WORK"
-          ls -l "$WORK" | head -20
+        uses: easydev-org/easyactions/log-stream@main
+        with:
+          token: ${{ github.token }}
+          name: ${{ matrix.name }}-prepare
+          interval: "10"
+          max_bytes: "60000"
+          command: |
+            set -eu
+            script="$WORK/${{ matrix.prepare }}"
+            [ -f "$script" ] || { echo "::error::no prepare script at $script"; exit 1; }
+            echo "=== prepare: ${{ matrix.prepare }}"
+            # `PYTHONUNBUFFERED` IS NOT ENOUGH ON ITS OWN - `easyvm.progress` flushes every line, so
+            # this is belt. A buffered stdout is a "live" log that says nothing for minutes.
+            PYTHONUNBUFFERED=1 python3 "$script" --work "$WORK"
+            ls -l "$WORK" | head -20
 
       - name: pull the files this leg boots from ghcr - and nothing else
         # THE INSTALL STAGE ONLY EVER READS ghcr. It does NOT fall back to a vendor URL: a leg's
@@ -210,7 +223,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EASYVM_ASSETS: ${{ toJSON(matrix.assets) }}
-          EASYVM_ASSETS_REPOSITORY: ${{ inputs.disks_repository }}
         run: |
           set -eu
           python3 - <<'PY'
@@ -239,18 +251,32 @@ jobs:
           ls -l "$WORK" | head -20
 
       - name: put an ssh server in the disk before it boots
+        # STREAMED, because this is ten minutes of `debugfs rdump`, a chroot `apt-get` and an
+        # `mke2fs -E offset`. Its lines are the only place that says which of the three it is on.
         if: matrix.seed != '' && matrix.seed != 'false'
-        run: |
-          set -eu
-          disk="$WORK/disk.qcow2"
-          [ -s "$disk" ] || { echo "::error::no disk at $disk to seed"; exit 1; }
-          script="$WORK/scripts/seed-ssh.sh"
-          [ -f "$script" ] || { echo "::error::this repository has no scripts/seed-ssh.sh"; exit 1; }
-          sh "$script" "$disk" "${{ matrix.seed-family || 'apt' }}"
-          qemu-img info "$disk" | grep -E 'virtual size|disk size'
+        uses: easydev-org/easyactions/log-stream@main
+        with:
+          token: ${{ github.token }}
+          name: ${{ matrix.name }}-seed
+          interval: "10"
+          max_bytes: "60000"
+          command: |
+            set -eu
+            disk="$WORK/disk.qcow2"
+            [ -s "$disk" ] || { echo "::error::no disk at $disk to seed"; exit 1; }
+            script="$WORK/scripts/seed-ssh.sh"
+            [ -f "$script" ] || { echo "::error::this repository has no scripts/seed-ssh.sh"; exit 1; }
+            sh "$script" "$disk" "${{ matrix.seed-family || 'apt' }}"
+            qemu-img info "$disk" | grep -E 'virtual size|disk size'
 
       - name: run the walkthrough
-        # THE SCRIPT IS THE STAGE, AND IT IS RUN BY THE ASYNC RUNNER.
+        # THE SCRIPT IS THE STAGE, AND IT IS STREAMED, because it is the step that runs for up to
+        # ninety minutes. `easyvm.progress` prints a clock on every line, a download that says its
+        # rate and ETA, the OCR text of every page it reads and the similarity score of every
+        # comparison - and `log-stream` publishes those to a check run every ten seconds, so the
+        # question "which page is it on" has an answer while the leg is still running.
+        #
+        # THE SCRIPT IS ALSO RUN BY THE ASYNC RUNNER.
         #
         # `easyvm-run-async` exists because a budget has to be a REAL deadline. A synchronous wait
         # written as `for ... sleep()` bounds only the pauses: a request that connects and then
@@ -262,17 +288,23 @@ jobs:
         # AND IT FINALISES ON ANY EXIT - a `StepTimeout`, a raised error, Ctrl-C - in this order:
         # stop the recording (the daemon encodes the mp4), stop the machine (releases /dev/kvm).
         # A leg that overruns therefore costs its budget and still leaves its video and a free KVM.
-        run: |
-          set -eu
-          script="$WORK/${{ matrix.script }}"
-          [ -f "$script" ] || { echo "::error::no walkthrough at $script"; exit 1; }
-          easyvm-run-async "$script" \
-            --work "$WORK" \
-            --daemon-work "$DAEMON_WORK" \
-            --daemon http://daemon:8080 \
-            --var out="${{ matrix.out }}" \
-            --var user="${{ inputs.user }}" \
-            --var password="${{ inputs.password }}"
+        uses: easydev-org/easyactions/log-stream@main
+        with:
+          token: ${{ github.token }}
+          name: ${{ matrix.name }}-live
+          interval: "10"
+          max_bytes: "60000"
+          command: |
+            set -eu
+            script="$WORK/${{ matrix.script }}"
+            [ -f "$script" ] || { echo "::error::no walkthrough at $script"; exit 1; }
+            PYTHONUNBUFFERED=1 easyvm-run-async "$script" \
+              --work "$WORK" \
+              --daemon-work "$DAEMON_WORK" \
+              --daemon http://daemon:8080 \
+              --var out="${{ matrix.out }}" \
+              --var user="${{ inputs.user }}" \
+              --var password="${{ inputs.password }}"
 
       - name: what it produced
         if: always()
