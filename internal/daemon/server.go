@@ -22,6 +22,7 @@
 package daemon
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"github.com/easydev-org/easyvm/internal/journal"
@@ -989,12 +990,12 @@ func (d *Daemon) interactiveConn() (*qmp.Conn, error) {
 	return conn, err
 }
 
-// screenshot writes one frame and answers where it is.
+// screenshot writes one frame and answers with the frame itself, base64-encoded in `screen.png`.
 //
-// `path` NAMES THE FILE THE DAEMON WRITES, when the caller gives one: the Python client serves the
-// SAME file back with `GET /frame?path=`, so the image it compares against is byte-for-byte the one
-// this call captured. Without it the frame lands in `live/` beside the other captures, which is what
-// a post-mortem reads.
+// `path` NAMES A FILE THE DAEMON ALSO WRITES, when the caller gives one, so a later artifact step
+// finds the picture on disk. THE BYTES ARE ALWAYS IN THE RESPONSE, which is the only capture: two
+// requests for "the screen" would be two `screendump`s, and on a guest that is animating those are
+// two different pictures - see `protocol.Screen.PNG`.
 func (d *Daemon) screenshot() Response { return d.screenshotTo("") }
 
 func (d *Daemon) screenshotTo(path string) Response {
@@ -1011,22 +1012,29 @@ func (d *Daemon) screenshotTo(path string) Response {
 		return Response{OK: false, Error: fmt.Sprintf("screenshot: %v", err)}
 	}
 	shot := &Screen{Path: f.Path, Width: f.Width, Height: f.Height}
-	// A CALLER THAT NAMED A PATH GETS THE FRAME COPIED THERE, so the file it reads back is the one
-	// this call captured. A copy failure is reported rather than hidden: the caller asked for a file.
+
+	// A CALLER THAT NAMED A PATH GETS THE FRAME COPIED THERE, so a later artifact step finds it.
 	if path != "" {
 		dest := path
 		if !filepath.IsAbs(dest) {
 			dest = filepath.Join(d.work, dest)
 		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err == nil {
-			if err := copyFile(f.Path, dest); err != nil {
-				return Response{OK: false, Error: fmt.Sprintf("writing %s: %v", dest, err)}
-			}
-			shot = &Screen{Path: dest, Width: f.Width, Height: f.Height}
-		} else {
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return Response{OK: false, Error: err.Error()}
 		}
+		if err := copyFile(f.Path, dest); err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("writing %s: %v", dest, err)}
+		}
+		shot.Path = dest
 	}
+
+	// THE FRAME, INLINE. ONE CAPTURE, ONE RESPONSE, NO SECOND REQUEST.
+	body, err := os.ReadFile(f.Path)
+	if err != nil {
+		return Response{OK: false, Error: fmt.Sprintf("reading the frame: %v", err)}
+	}
+	shot.PNG = base64.StdEncoding.EncodeToString(body)
+
 	st := d.snapshot()
 	return Response{OK: true, State: &st, Screen: shot}
 }

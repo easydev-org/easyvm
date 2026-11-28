@@ -1,0 +1,271 @@
+name: stage-python
+
+# THE WALKTHROUGH AS A PYTHON SCRIPT, IN TWO CONTAINERS. THIS IS THE v0.0.5 PATH.
+#
+# `stage.yml` starts the daemon INSIDE the job's `container:` and drives a `.walk` file with
+# `easyvm run`. This file is the other arrangement, and it exists because the `.walk` language is
+# being deleted: a walkthrough is a Python file, it runs in a container that has python, and the
+# daemon it talks to is a SEPARATE container that owns /dev/kvm.
+#
+#	container:  easyvm-client    python 3.13, tesseract, qemu-img, curl, git   <- the steps run here
+#	services:   daemon           easyvm, whose own CMD is `serve`               <- the one machine
+#
+# EVERY PART OF THAT WAS MEASURED BEFORE THIS FILE WAS WRITTEN (probe-two-containers, run
+# 46164305962, all steps green):
+#
+#	--device /dev/kvm is accepted by a `services:` container      the daemon answered a `launch`
+#	the packages are public, and an anonymous pull works          ghcr answered 200 for both
+#	the job and the service see ONE work directory                 the job wrote a PNG, the daemon
+#	                                                              served the same 70 bytes back
+#	the daemon is reachable at `daemon:8080` from the job's steps SERVICE_NETWORK_OK
+#
+# = ONE DIRECTORY, TWO NAMES - THE BUG THIS FILE FIRST HAD ==============================
+#
+# The probe printed it: the JOB sees the workspace at `/__w/<repo>/<repo>` and the DAEMON sees the
+# same bytes at `/work`, because `services.volumes` mounts the host workspace at `/work`. A step that
+# wrote `/work/disk.qcow2` in the job wrote nothing; a script that called `vm.compress` on a
+# daemon-spelled path found nothing on its own side.
+#
+# SO THERE ARE TWO NAMES IN THIS FILE AND THEY ARE NOT INTERCHANGEABLE:
+#
+#	$GITHUB_WORKSPACE/...   what a STEP writes and reads, and what qemu-img and the uploader open
+#	/work/...               what a REQUEST PAYLOAD names, and what the script puts in its qemu argv
+#
+# `easyvm-run --work $GITHUB_WORKSPACE --daemon-work /work` carries the pair into the client, which
+# translates every path it SENDS and leaves every path it OPENS alone. One place, stated once.
+#
+# = `actions/checkout` WORKS HERE, MEASURED ==========================================
+#
+# This file first carried a `git clone`, on the belief that a `uses:` step cannot run in an image
+# with no node. A real `stage.yml` leg on the same kind of image disproved it - run 46155895842, job
+# step 3, `Run actions/checkout@v4 -> success`, with no node in the container - so the repository's
+# own files (a walkthrough `.py`, `scripts/seed-ssh.sh`, `.github/pull-artifact.sh`) come from the
+# action and nothing here has to fetch them.
+
+on:
+  workflow_call:
+    inputs:
+      stages:
+        description: "matrix legs: name, script, pull, out, publish, seed, seed-family, floor_mb, timeout"
+        type: string
+        required: true
+      group:
+        description: "the concurrency group, one per OS, owned by the caller"
+        type: string
+        required: true
+      daemon_image_tag:
+        description: "the easyvm image the daemon runs from"
+        type: string
+        default: "v0.0.5-rc"
+      client_image_tag:
+        description: "the easyvm-client image the steps run from"
+        type: string
+        default: "v0.0.5"
+      disks_repository:
+        description: "the ghcr package this leg PULLS its disk from"
+        type: string
+        default: "easydev-org/easyvm-linux"
+      publish_repository:
+        description: "the ghcr package this leg PUSHES to; empty means this repository"
+        type: string
+        default: ""
+      disk_gb:
+        description: "free GB this leg needs"
+        type: string
+        default: "40"
+      password:
+        description: "the guest account's password"
+        type: string
+        default: "admin1"
+      user:
+        description: "the guest account"
+        type: string
+        default: "vmuser"
+      disk_floor_mb:
+        description: >-
+          the smallest compressed disk, in MiB, this leg will publish. A leg overrides it with
+          `floor_mb`. A complete NetBSD compresses to 511.0 MiB, so one constant for every guest is
+          wrong - see the same input in stage.yml.
+        type: string
+        default: "512"
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    container:
+      image: ghcr.io/easydev-org/easyvm-client:${{ inputs.client_image_tag }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # NET_RAW IS FOR THE DIAGNOSIS, NOT THE PRODUCT: tcpdump and raw ICMP need it. The engine's
+      # own network path (tap, bridge, iptables) needs NET_ADMIN, and THAT lives on the service,
+      # which is where qemu runs.
+      options: --cap-add NET_RAW
+    services:
+      daemon:
+        # THE ENGINE'S IMAGE, WHOSE CMD IS `serve --work /work --http :8080`. A `services:` container
+        # cannot be given a command; this image does not need one. THIS IS PID 1 OF ITS OWN
+        # CONTAINER AND THE ONLY DAEMON - nothing here starts a second one.
+        image: ghcr.io/easydev-org/easyvm:${{ inputs.daemon_image_tag }}
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        options: >-
+          --device /dev/kvm --device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW
+        volumes:
+          # THE ONE DIRECTORY BOTH CONTAINERS SEE, mounted where the daemon's `--work` already points.
+          # The probe proved the two containers get the same bytes; it did not have to be assumed.
+          - ${{ github.workspace }}:/work
+        ports:
+          - 8080:8080
+    permissions:
+      contents: read
+      packages: write
+      checks: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.stages) }}
+    env:
+      # THE TWO NAMES, IN ONE PLACE, FOR EVERY STEP BELOW.
+      WORK: ${{ github.workspace }}
+      DAEMON_WORK: /work
+      EASYVM_HTTP: http://daemon:8080
+      EASYVM_DAEMON: http://daemon:8080
+      EASYVM_WORK: ${{ github.workspace }}
+      EASYVM_DAEMON_WORK: /work
+    steps:
+      - uses: actions/checkout@v4
+        # IT RUNS IN THIS IMAGE EVEN THOUGH THERE IS NO NODE IN IT, AND THAT WAS MEASURED RATHER
+        # THAN ASSUMED. This file first carried a `git clone` because "python-slim has no node, so a
+        # `uses:` step cannot run" - and a real stage.yml leg on the same kind of image (run
+        # 46155895842, job step 3) shows `Run actions/checkout@v4 -> success` with no node in the
+        # container. GitHub runs the action's entrypoint itself rather than from the image.
+        #
+        # SO THE REPOSITORY'S OWN FILES ARE HERE FOR FREE: a walkthrough `.py`, `scripts/seed-ssh.sh`,
+        # `.github/pull-artifact.sh`.
+
+      - name: the two containers, and the two names of one directory
+        # THE PROBE'S OWN ASSERTIONS, RE-RUN FOR THIS LEG, so a broken service is this step rather
+        # than a script failure forty minutes in. It prints both names because they are the bug this
+        # file had: the JOB sees the workspace at `$GITHUB_WORKSPACE`, the DAEMON sees the same bytes
+        # at `/work`, and a step that used one name for the other's file wrote nothing.
+        run: |
+          set -eu
+          for i in $(seq 1 30); do
+            if python3 -c "import urllib.request; print(urllib.request.urlopen('http://daemon:8080/healthz', timeout=3).read().decode().strip())" > /tmp/h 2>/dev/null; then
+              [ "$(cat /tmp/h)" = "ok" ] && { echo "the daemon answers at daemon:8080"; break; }
+            fi
+            [ "$i" = "30" ] && { echo "::error::the daemon did not answer at daemon:8080"; exit 1; }
+            sleep 2
+          done
+          echo "WORK=$WORK (the job's name)"
+          echo "DAEMON_WORK=$DAEMON_WORK (the daemon's name for the same directory)"
+          ls -ld "$WORK"
+
+      - name: pull the input disk
+        # AN INSTALL HAS NO INPUT. Every other leg pulls the disk the leg before it published, and
+        # THE SCRIPT THAT DOES IT IS THE CALLER'S - `.github/pull-artifact.sh`, the same one
+        # `stage.yml` uses, because it resumes a reset blob with `Range:` and `oras pull` does not.
+        #
+        # THE DESTINATION IS `$WORK/disk.qcow2`, WHICH THE DAEMON CALLS `/work/disk.qcow2`. Both are
+        # the same bytes; a script names the second in its qemu argv.
+        if: matrix.pull != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="${{ matrix.pull }}"
+          [ -n "$tag" ] || exit 0
+          script="$WORK/.github/pull-artifact.sh"
+          [ -f "$script" ] || {
+            echo "::error::this repository has no .github/pull-artifact.sh, which this stage needs"
+            echo "::error::to read the package. Copy it from easydev-org/easyvm."
+            exit 1
+          }
+          echo "=== pull $tag"
+          sh "$script" ghcr.io \
+             "$(printf '%s' '${{ inputs.disks_repository }}' | tr '[:upper:]' '[:lower:]')" \
+             "$tag" "$WORK/disk.qcow2" || {
+            echo "::error::$tag is not in the package. This leg pulls the disk the leg before it"
+            echo "::error::published; a missing tag here means THAT job published nothing."
+            exit 1
+          }
+          ls -l "$WORK"/*.qcow2
+
+      - name: put an ssh server in the disk before it boots
+        if: matrix.seed != '' && matrix.seed != 'false'
+        run: |
+          set -eu
+          disk="$WORK/disk.qcow2"
+          [ -s "$disk" ] || { echo "::error::no disk at $disk to seed"; exit 1; }
+          script="$WORK/scripts/seed-ssh.sh"
+          [ -f "$script" ] || { echo "::error::this repository has no scripts/seed-ssh.sh"; exit 1; }
+          sh "$script" "$disk" "${{ matrix.seed-family || 'apt' }}"
+          qemu-img info "$disk" | grep -E 'virtual size|disk size'
+
+      - name: run the walkthrough
+        # THE SCRIPT IS THE STAGE. `easyvm-run` waits for the daemon, imports the file, calls `run`,
+        # and STOPS THE MACHINE EVEN WHEN THE SCRIPT RAISED - a machine that outlived its script
+        # would hold /dev/kvm and the next leg would find the slot taken.
+        #
+        # `--work` AND `--daemon-work` ARE THE TWO NAMES. The script and qemu-img use the first; the
+        # payloads it sends name the second.
+        run: |
+          set -eu
+          script="$WORK/${{ matrix.script }}"
+          [ -f "$script" ] || { echo "::error::no walkthrough at $script"; exit 1; }
+          easyvm-run "$script" \
+            --work "$WORK" \
+            --daemon-work "$DAEMON_WORK" \
+            --daemon http://daemon:8080 \
+            --var out="${{ matrix.out }}" \
+            --var user="${{ inputs.user }}" \
+            --var password="${{ inputs.password }}"
+
+      - name: what it produced
+        if: always()
+        run: |
+          set -u
+          ls -l "$WORK" || true
+          for f in "$WORK"/*.qcow2; do
+            [ -e "$f" ] || continue
+            printf '%s: %s MiB\n' "$f" "$(( $(stat -c %s "$f") >> 20 ))"
+          done
+
+      - name: the disk is worth publishing
+        # THE DECISION, AND THE FLOOR THAT MAKES IT MEAN SOMETHING. `qemu-img create` writes a
+        # 197,632-byte header, so a script whose every click missed still produces a file `-s`
+        # accepts; the floor is what stops it being published as an installed system.
+        if: always() && matrix.out != '' && matrix.publish != ''
+        run: |
+          set -eu
+          out="$WORK/${{ matrix.out }}"
+          if [ ! -s "$out" ]; then
+            echo "no disk at $out to publish (the script may not write one)"
+            exit 0
+          fi
+          floor="${{ matrix.floor_mb || inputs.disk_floor_mb }}"
+          case "$floor" in ''|*[!0-9]*) floor=512 ;; esac
+          size=$(stat -c %s "$out")
+          if [ "$size" -lt $((floor * 1024 * 1024)) ]; then
+            echo "::error::$out is $size bytes, below the ${floor} MiB floor for an installed system."
+            echo "::error::This is a qcow2 header with nothing written to it - the walkthrough's"
+            echo "::error::clicks did not reach the installer's disk."
+            exit 1
+          fi
+          echo "tag=${{ matrix.publish }}" >> "$GITHUB_ENV"
+          echo "out=$out" >> "$GITHUB_ENV"
+
+      - name: push the disk
+        # THE ACTION OWNS THE REGISTRY, exactly as in `stage.yml`: `oci-push` installs oras, logs in
+        # with the token and uses `--distinct-from` so a stage that changed nothing is a failure
+        # rather than a republish of identical bytes.
+        if: always() && env.out != '' && env.tag != ''
+        uses: easydev-org/easyactions/oci-push@main
+        with:
+          token: ${{ github.token }}
+          repository: ${{ inputs.publish_repository || github.repository }}
+          tag: ${{ env.tag }}
+          path: ${{ env.out }}

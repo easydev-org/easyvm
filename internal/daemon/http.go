@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/easydev-org/easyvm/internal/protocol"
@@ -119,17 +118,6 @@ func (d *Daemon) ServeHTTP(opts HTTPServeOptions) error {
 	mux.HandleFunc("/api/state", d.handleState)
 	mux.HandleFunc("/api/screen", d.handleScreenJSON)
 	mux.HandleFunc("/screen.png", d.handleScreenPNG)
-	// A FRAME THE DAEMON ALREADY WROTE, BY PATH.
-	//
-	// `POST /api/command {"command":"screenshot","path":"shot.png"}` answers with where the file is;
-	// a caller that then wants the BYTES asks here, and gets exactly the file that call captured. It
-	// is one capture rather than two, which matters because two screenshots a few milliseconds apart
-	// are two different pictures on a guest that is animating.
-	//
-	// THE PATH IS CONFINED TO THE WORK DIRECTORY. This listener has no authentication of its own and
-	// is reachable from the pod network, so "read any file on the host" would be a file server for
-	// the whole container - including the disks. `filesIn` refuses an escape before opening anything.
-	mux.HandleFunc("/api/frame", d.handleFrameByPath)
 	mux.HandleFunc("/api/click", d.handleClick)
 	mux.HandleFunc("/api/double", d.handleDouble)
 	mux.HandleFunc("/api/key", d.handleKey)
@@ -197,40 +185,6 @@ const DefaultHTTPAddr = ":8080"
 func (d *Daemon) handleState(w http.ResponseWriter, r *http.Request) {
 	st := d.snapshot()
 	writeJSON(w, http.StatusOK, Response{OK: true, State: &st})
-}
-
-// handleFrameByPath serves a PNG the daemon wrote, named by a query parameter.
-//
-//	GET /api/frame?path=live/frame-12.png
-//
-// THE PATH IS RESOLVED AGAINST THE WORK DIRECTORY AND MUST STAY INSIDE IT. A relative path is joined
-// to `d.work`; an absolute one is accepted only if it is already under `d.work`. That is not
-// tidiness - this listener has no auth and can be reached from the pod network, so "serve any file"
-// would publish the disks and the qemu sockets.
-func (d *Daemon) handleFrameByPath(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("path")
-	if name == "" {
-		http.Error(w, "needs ?path=<a frame this daemon wrote>", http.StatusBadRequest)
-		return
-	}
-	full := name
-	if !filepath.IsAbs(full) {
-		full = filepath.Join(d.work, full)
-	}
-	rel, err := filepath.Rel(d.work, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		http.Error(w, "that path is outside the daemon's work directory", http.StatusForbidden)
-		return
-	}
-	f, err := os.Open(full)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("opening the frame: %v", err), http.StatusNotFound)
-		return
-	}
-	defer f.Close()
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = io.Copy(w, f)
 }
 
 func (d *Daemon) handleScreenJSON(w http.ResponseWriter, r *http.Request) {

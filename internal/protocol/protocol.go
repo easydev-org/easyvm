@@ -245,9 +245,23 @@ type Recording struct {
 
 // Screen is one captured frame.
 type Screen struct {
+	// Path is where the frame was written ON THE DAEMON's disk, when it was written at all.
 	Path   string `json:"path"`
 	Width  int    `json:"width"`
 	Height int    `json:"height"`
+	// PNG IS THE FRAME ITSELF, base64 standard-encoded.
+	//
+	// IT IS INLINE BECAUSE THE SEPARATE FETCH WAS A SECOND CAPTURE. `POST screenshot` followed by
+	// `GET /screen.png` runs `screendump` TWICE, and on a guest that is animating - an install
+	// progress bar, a fading dialog - those are two different pictures. A script that compares a
+	// screen against a reference wants the one it asked for, not a neighbour a few milliseconds
+	// later.
+	//
+	// THE COST IS A THIRD AGAIN ON THE WIRE: a 1920x1080 PNG is a few hundred KB, so the JSON is
+	// under about 2 MB. That is nothing for a check a script makes once per step, and it is why the
+	// browser's once-a-second live view still uses `GET /screen.png`, which streams raw PNG bytes and
+	// makes its own capture. Two callers, two shapes, each paying for what it uses.
+	PNG string `json:"png,omitempty"`
 }
 
 // The two MODES a daemon can be asked for, and they are different products rather than different
