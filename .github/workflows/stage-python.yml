@@ -335,7 +335,12 @@ jobs:
           PY
           echo "=== console.log (the guest's own words) ==="
           tail -40 "$WORK/console.log" 2>/dev/null || echo "  (no console.log)"
-          echo "=== anything qemu wrote into the work directory ==="
+          echo "=== qemu.log - what QEMU ITSELF said, which the engine's message points at ==="
+          # THE ONE FILE THAT NAMES THE CAUSE: a missing -device, a -machine option it does not know,
+          # an accelerator it cannot use. It is written by the daemon into the shared work directory
+          # because its own stderr is a `services:` sibling's log that nothing prints.
+          tail -40 "$WORK/qemu.log" 2>/dev/null || echo "  (no qemu.log - qemu was never started)"
+          echo "=== every log in the work directory ==="
           ls -l "$WORK"/*.log 2>/dev/null || true
 
       - name: what it produced

@@ -85,13 +85,13 @@ func (d *Daemon) launch(req Request) Response {
 
 	drv, closeDriver, err := newDriverCore(d, nil, d.work, disk, port, user, password, nil)
 	if err != nil {
-		d.abandonSlot(slot)
+		d.abandonSlot(slot, err)
 		return Response{OK: false, Error: fmt.Sprintf("the machine could not be prepared: %v", err)}
 	}
 	concrete, ok := drv.(*Driver)
 	if !ok {
 		closeDriver()
-		d.abandonSlot(slot)
+		d.abandonSlot(slot, nil)
 		return Response{OK: false, Error: "this daemon built a driver it cannot launch"}
 	}
 
@@ -110,13 +110,13 @@ func (d *Daemon) launch(req Request) Response {
 	}
 	if err := concrete.Machine().Boot(spec); err != nil {
 		closeDriver()
-		d.abandonSlot(slot)
+		d.abandonSlot(slot, err)
 		return Response{OK: false, Error: fmt.Sprintf("boot: %v", err)}
 	}
 
 	if err := d.publish(slot, concrete, closeDriver); err != nil {
 		closeDriver()
-		d.abandonSlot(slot)
+		d.abandonSlot(slot, err)
 		return Response{OK: false, Error: err.Error()}
 	}
 
@@ -135,12 +135,22 @@ func (d *Daemon) launch(req Request) Response {
 }
 
 // abandonSlot clears a reservation whose boot failed, WITHOUT touching a machine (there is none).
-func (d *Daemon) abandonSlot(slot *machineSlot) {
+//
+// IT KEEPS THE REASON. MEASURED on run 46181878019: a `launch` that failed BEFORE qemu was started
+// left `status: failed` and `qemu: {running: null}`, and the state carried no `error` - because this
+// function only set the status. A reader could see that it failed and not why, and the actual
+// sentence had gone to the daemon's stderr, which is a `services:` sibling's log that the job never
+// prints.
+func (d *Daemon) abandonSlot(slot *machineSlot, reason error) {
 	d.mu.Lock()
 	if d.machine == slot {
 		d.machine = nil
 	}
 	d.st.Status = "failed"
+	if reason != nil {
+		d.st.Error = reason.Error()
+		d.st.Message = "the machine could not be started"
+	}
 	d.mu.Unlock()
 }
 

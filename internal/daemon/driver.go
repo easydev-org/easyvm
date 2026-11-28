@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -1022,8 +1023,26 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 	// paths in the command line are the ones the DAEMON contributes: the qmp socket, the vnc display
 	// and the serial log.
 	cmd.Dir = d.work
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// QEMU'S OWN WORDS GO TO A FILE IN THE WORK DIRECTORY AS WELL AS TO THIS PROCESS'S STDERR.
+	//
+	// MEASURED on run 46180526634: qemu exited and the daemon said only
+	//
+	//	boot: qemu exited before its QMP socket appeared (exit status 1)
+	//
+	// with "qemu's own output is above" - and above was the DAEMON CONTAINER'S log, which is a
+	// `services:` sibling the job never prints. The ONE sentence that names a missing -device or an
+	// accelerator it cannot use went somewhere nobody reads.
+	//
+	// THE WORK DIRECTORY IS THE PLACE BOTH SIDES SEE: the job mounts it and prints it in the
+	// diagnosis step. So the process writes to both, and a failed boot leaves a `qemu.log` beside the
+	// disk it was asked to start.
+	if qemuLog, ferr := os.Create(filepath.Join(d.work, "qemu.log")); ferr == nil {
+		cmd.Stdout = io.MultiWriter(os.Stdout, qemuLog)
+		cmd.Stderr = io.MultiWriter(os.Stderr, qemuLog)
+	} else {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	}
 	d.logf("qemu " + strings.Join(args, " "))
 
 	// THE PROCESS IS STARTED AND OWNED IN ONE STEP, WHICH IS THE WHOLE POINT OF `qemuProcess`.
