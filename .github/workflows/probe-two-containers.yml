@@ -1,102 +1,158 @@
 name: probe-two-containers
 
-# CAN A JOB RUN TWO CONTAINERS, SHARE ONE DIRECTORY, AND TALK OVER HTTP?
+# THE ARRANGEMENT v0.0.5 NEEDS, MEASURED WITH THE REAL IMAGES RATHER THAN GUESSED.
 #
-# Before any of v0.0.5 is written. A GitHub Actions job has ONE `container:`; `services:` containers
-# are siblings of it, not children. That means the daemon and the pyclient cannot both be
-# `container:`, and three things decide which one goes where:
+# The first version of this probe asked the right questions and answered none: it ran `curl` inside
+# `debian:trixie-slim`, which has no curl, and failed with `curl: not found` on a service that was
+# actually serving. Nothing about containers was learned from it, and the comment it left behind -
+# "a service cannot have /dev/kvm" - was an assumption, not a measurement.
 #
-#   1. A SERVICE CANNOT HAVE /dev/kvm. `services:` has no `options: --device` equivalent that grants
-#      a device, so the DAEMON must be the `container:` and the pyclient the service. This probe
-#      does not need KVM and does not test for it; it is stated here because it is the reason for
-#      the arrangement.
+# THE FOUR QUESTIONS THAT DECIDE THE LAYOUT:
 #
-#   2. DOES A SERVICE SEE THE SAME DIRECTORY? The service's `volumes:` take HOST paths, while
-#      `${{ github.workspace }}` inside a container job is a MOUNT path. If those disagree, a shared
-#      /work silently becomes two directories.
+#   1. CAN A `services:` CONTAINER HAVE /dev/kvm?
+#      If `--device /dev/kvm` is refused, docker fails to create the container and this job dies in
+#      seconds. That failure IS the answer.
 #
-#   3. CAN THE JOB REACH THE SERVICE OVER HTTP? That is how the pyclient will be driven.
+#   2. CAN A `services:` CONTAINER PULL A PRIVATE ghcr IMAGE?
+#      Both images are private packages.
 #
-# THE SERVICE IS A ONE-LINE HTTP SERVER so both 2 and 3 are answered in a single request: it serves
-# /shared over :8080, and the job asks it for the file it just wrote.
+#   3. DO THE SERVICE AND THE JOB SEE THE SAME `work` DIRECTORY?
+#      THIS IS THE ONE STILL GENUINELY UNKNOWN, and the reason this file exists. `services.volumes:`
+#      takes a HOST path, while `${{ github.workspace }}` inside a `container:` job is the path
+#      INSIDE that container (`/__w/<repo>/<repo>`). If they are not the same directory the daemon
+#      gets an empty one and nothing in the pipeline works. The step below prints both sides and
+#      fails with them, so a "no" is a diagnosis rather than a mystery.
+#
+#   4. CAN THE JOB REACH THE DAEMON BY SERVICE NAME?
+#      Job steps run inside the `container:`, so the daemon is at `daemon:8080`, not 127.0.0.1.
+#
+# AND WHY A SERVICE CAN RUN THE DAEMON AT ALL: the easyvm image ends with
+#
+#	ENTRYPOINT ["/usr/local/bin/easyvm"]
+#	CMD ["serve", "--work", "/work", "--http", ":8080"]
+#
+# so the image's own default command IS the daemon. A `services:` container cannot be given a command,
+# and this one does not need one.
 
 on:
   workflow_dispatch:
+    inputs:
+      daemon_tag:
+        description: "the easyvm image tag the daemon runs from"
+        default: "latest"
+      client_tag:
+        description: "the easyvm-client image tag the job runs from"
+        default: "v0.0.5"
 
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     container:
-      image: debian:trixie-slim
+      # THE CLIENT IS THE JOB'S CONTAINER: it is where arbitrary commands run, which is what a
+      # walkthrough needs.
+      image: ghcr.io/easydev-org/easyvm-client:${{ inputs.client_tag }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     services:
-      peer:
-        # THE IMAGE'S OWN ENTRYPOINT IS THE SERVER, because `options:` cannot pass a command.
-        # nginx serves a directory over HTTP with no arguments at all, which is exactly the shape a
-        # service needs here.
-        image: nginx:alpine
+      daemon:
+        image: ghcr.io/easydev-org/easyvm:${{ inputs.daemon_tag }}
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        # QUESTION 1: THE DEVICE, AND THE CAPABILITIES THE ENGINE'S NETWORK NEEDS.
+        options: --device /dev/kvm --device /dev/net/tun --cap-add NET_ADMIN
         volumes:
-          # THE HOST PATH FORM. This line is the whole question.
-          # nginx serves /usr/share/nginx/html, so the host directory is mounted there.
-          - ${{ github.workspace }}:/usr/share/nginx/html:ro
+          # QUESTION 3, THE FORM THAT IS ACTUALLY DOCUMENTED FOR `services:`: a HOST path on the left.
+          # `${{ github.workspace }}` is the CONTAINER path in a job like this one, so this line is
+          # as likely to be wrong as right - and the step below measures which.
+          - ${{ github.workspace }}:/work
         ports:
-          - 80:80
-        # `services:` HAS NO `command:` KEY, AND THAT IS A REAL CONSTRAINT rather than a detail.
-        # The only lever is `options:`, which becomes docker's own flags - so the entrypoint is
-        # replaced and the arguments ride along here. This is worth measuring now because the
-        # pyclient service will need exactly this shape: an image whose default command is not the
-        # one we want to run.
-        # NO `options:` AT ALL, AND THAT IS THE MEASURED ANSWER.
-        #
-        # The first version tried to pass a command here:
-        #
-        #	options: --entrypoint /bin/sh -c 'python3 -m http.server 8080 --directory /shared'
-        #
-        # and Actions handed docker
-        #
-        #	--entrypoint /bin/sh -c 'python3 -m http.server 8080 --directory /shared'
-        #
-        # so docker read `-c` as its own `--cpu-shares`:
-        #
-        #	invalid argument "'python3" for "-c, --cpu-shares" flag
-        #
-        # `options:` becomes docker flags, not a shell, and there is no quoting layer to hide
-        # behind. A service therefore runs WHATEVER THE IMAGE SAYS, which for v0.0.5 means the
-        # pyclient image carries its own entrypoint - the same conclusion the daemon image already
-        # lives by.
+          - 8080:8080
 
     steps:
-      - name: the job writes a file into its workspace
-        run: |
-          set -eu
-          echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
-          mkdir -p "$GITHUB_WORKSPACE"
-          echo "written-by-the-job" > "$GITHUB_WORKSPACE/from-job.txt"
-          ls -la "$GITHUB_WORKSPACE" | head
+      - uses: actions/checkout@v4
 
-      - name: does the service serve that same directory over HTTP?
+      - name: what this job thinks the workspace is
+        run: |
+          set -u
+          echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
+          echo "pwd=$(pwd)"
+          ls -ld "$GITHUB_WORKSPACE"
+
+      - name: question 4 - the daemon answers over the service network
         run: |
           set -eu
-          # THE ONE REQUEST THAT ANSWERS BOTH QUESTIONS. If the body is `written-by-the-job`, the
-          # service is looking at the same bytes the job wrote - which means the volumes line used
-          # the right form. If it is a 404, the two containers have different directories.
           for i in $(seq 1 30); do
-            if body=$(curl -fsS --max-time 2 http://127.0.0.1:80/from-job.txt 2>/dev/null); then
-              echo "the service answered: $body"
-              [ "$body" = "written-by-the-job" ] && echo "SHARED_DIRECTORY_IS_THE_SAME" && exit 0
-              echo "::error::the service served different bytes"; exit 1
+            if python3 -c "import urllib.request; print(urllib.request.urlopen('http://daemon:8080/healthz', timeout=3).read().decode().strip())" > /tmp/health 2>/dev/null; then
+              body=$(cat /tmp/health)
+              echo "the daemon answered: $body"
+              if [ "$body" = "ok" ]; then echo "SERVICE_NETWORK_OK"; exit 0; fi
             fi
             sleep 2
           done
-          echo "::error::the service never answered on 127.0.0.1:80"
-          curl -v --max-time 3 http://peer:80/from-job.txt 2>&1 | tail -5 || true
+          echo "::error::the daemon at daemon:8080 never answered"
           exit 1
 
-      - name: and can the job write a file the service will see?
+      - name: question 1 - the daemon answers and checks its input
         run: |
           set -eu
-          echo "written-by-the-job-2" > "$GITHUB_WORKSPACE/from-job-2.txt"
-          sleep 1
-          body=$(curl -fsS --max-time 5 http://127.0.0.1:80/from-job-2.txt)
-          echo "the service answered: $body"
-          [ "$body" = "written-by-the-job-2" ] && echo "BOTH_DIRECTIONS_OK"
+          python3 - <<'PY'
+          import json, sys, urllib.error, urllib.request
+          req = urllib.request.Request(
+              "http://daemon:8080/api/command",
+              data=json.dumps({"command": "launch", "disk": "does-not-exist.qcow2",
+                               "args": ["-m", "1"]}).encode(),
+              headers={"Content-Type": "application/json"}, method="POST")
+          try:
+              r = json.loads(urllib.request.urlopen(req, timeout=30).read())
+          except urllib.error.HTTPError as e:
+              r = json.loads(e.read())
+          print("launch answered:", json.dumps(r)[:400])
+          if r.get("ok"):
+              print("::error::a launch of a missing disk was accepted")
+              sys.exit(1)
+          if "no disk at" not in (r.get("error") or ""):
+              print("::error::the refusal was not the missing-disk check, so this proves nothing about kvm")
+              sys.exit(1)
+          print("THE DAEMON ANSWERS AND CHECKS ITS INPUT - the service container is alive with its devices")
+          PY
+
+      - name: question 3 - the job and the daemon share one work directory
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import base64, os
+          png = base64.b64decode(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAF"
+              "hAJ/lh6CzgAAAABJRU5ErkJggg==")
+          open(os.path.join(os.environ["GITHUB_WORKSPACE"], "probe-shared.png"), "wb").write(png)
+          print("the job wrote probe-shared.png into", os.environ["GITHUB_WORKSPACE"])
+          PY
+          python3 - <<'PY'
+          import sys, urllib.error, urllib.request
+          url = "http://daemon:8080/api/frame?path=probe-shared.png"
+          try:
+              body = urllib.request.urlopen(url, timeout=10).read()
+          except urllib.error.HTTPError as e:
+              print("::error::the daemon could not read work/probe-shared.png: HTTP %s %s"
+                    % (e.code, e.read()[:300].decode(errors="replace")))
+              print("::error::THE VOLUME LINE IS WRONG - the service sees a different directory than the job.")
+              print("::error::next: mount the HOST workspace (/home/runner/work/<repo>/<repo>), not "
+                    "${{ github.workspace }}, or give the job a named volume shared with the service.")
+              sys.exit(1)
+          if not body.startswith(b"\x89PNG"):
+              print("::error::the daemon served %d bytes that are not a PNG" % len(body))
+              sys.exit(1)
+          print("the daemon served the %d bytes the job wrote" % len(body))
+          print("SHARED_DIRECTORY_IS_THE_SAME")
+          PY
+
+      - name: the images' own verdicts
+        run: |
+          set -u
+          python3 --version
+          tesseract --version | head -1
+          qemu-img --version | head -1
+          python3 -c "import easyvm; print('client', easyvm.__version__)"

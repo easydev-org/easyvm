@@ -156,8 +156,19 @@ func TestThePublishStepDecidesAndTheActionTransfers(t *testing.T) {
 	//	the tag        `matrix.publish`, not the job's name: an install leg writes `linux-zorin` and
 	//	               the ssh leg pulls it, so the two names have to be different
 	//	no disk        an `ssh` leg's product is the disk it started from, and several write none
+	//
+	// THE FLOOR IS A NUMBER NOW, NOT A LITERAL `512 * 1024 * 1024`, and asserting the literal is what
+	// made this test fail for the wrong reason. MEASURED: a complete NetBSD 11.1 compresses to
+	// 535,887,872 bytes - 511.0 MiB - so one constant for every guest refused a real system, and
+	// `fa951e3` made it `matrix.floor_mb` with 512 as the default. What has to stay is the RULE: the
+	// publish step measures the output and refuses anything below `floor` MiB. A test that spells the
+	// arithmetic out would fail again the first time the unit changes, which is not the property it
+	// is checking.
 	for _, want := range []struct{ text, why string }{
-		{"512 * 1024 * 1024", "the floor that stops a qcow2 header being published as an installed system"},
+		{`floor="${disk_floor_mb}"`, "the leg's own floor, defaulting to the input"},
+		{`case "$floor" in ''|*[!0-9]*) floor=512 ;; esac`, "512 MiB as the default floor"},
+		{`size=$(stat -c %s "$out")`, "the measurement, because `-s` only tells zero from non-zero"},
+		{`[ "$size" -lt $((floor * 1024 * 1024)) ]`, "the refusal a header-only disk cannot pass"},
 		{`tag="${{ matrix.publish }}"`, "the tag the next stage pulls, which is not the job's name"},
 		{"no disk to publish at", "the tolerance for a stage that writes no disk"},
 	} {

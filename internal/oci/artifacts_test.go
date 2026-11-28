@@ -197,9 +197,15 @@ func TestTheWorkflowUsesTheOrganisationActions(t *testing.T) {
 	// 197,632-byte qcow2 - a header and nothing else - so a walk whose every click missed still
 	// produces a file `-s` accepts. MEASURED ON linux-zorin: published as 0 MiB, and the next stage
 	// pulled it and failed somewhere unrelated.
-	if !strings.Contains(src, "512 * 1024 * 1024") {
-		t.Error("the 512 MiB floor is gone. A leg whose clicks never reached the installer publishes " +
+	//
+	// IT IS `floor` MiB NOW RATHER THAN A LITERAL 512, for the NetBSD measurement in `fa951e3`; the
+	// rule is "measure the output and refuse below the floor", and that is what this asserts.
+	if !strings.Contains(src, `[ "$size" -lt $((floor * 1024 * 1024)) ]`) {
+		t.Error("the size floor is gone. A leg whose clicks never reached the installer publishes " +
 			"a qcow2 header, and `-s` accepts one")
+	}
+	if !strings.Contains(src, "floor=512") {
+		t.Error("the floor has no 512 MiB default, so a leg that declares none would publish a header")
 	}
 }
 
@@ -310,12 +316,12 @@ func TestThePublishStepRefusesAnEmptyQcow2(t *testing.T) {
 	if pub == "" {
 		t.Fatal("stage.yml has no `publish the disk` step")
 	}
-	if !strings.Contains(pub, "512 * 1024 * 1024") {
+	if !strings.Contains(pub, `[ "$size" -lt $((floor * 1024 * 1024)) ]`) {
 		t.Error("the publish step has no size floor, so a 197,632-byte qcow2 header - what " +
 			"`qemu-img create` writes and a walk that clicked nothing leaves behind - is published " +
 			"as if it were an installed system")
 	}
-	if !strings.Contains(pub, "below the 512 MiB floor") {
+	if !strings.Contains(pub, "below the ${floor} MiB floor") {
 		t.Error("the publish step refuses a small disk without saying why; the sentence is what " +
 			"tells the next reader this is a walk problem rather than a storage one")
 	}
