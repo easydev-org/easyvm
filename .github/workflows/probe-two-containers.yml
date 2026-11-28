@@ -72,8 +72,11 @@ jobs:
           - 8080:8080
 
     steps:
-      - uses: actions/checkout@v4
-
+      # NO `actions/checkout@v4` HERE, AND THAT IS A MEASUREMENT WAITING TO HAPPEN RATHER THAN A
+      # SHORTCUT. A `uses:` step in a `container:` job runs the action's node entrypoint INSIDE the
+      # container, and this image is python:3.13-slim - it has no node. The repo's files are not
+      # needed to answer any of the four questions, so the probe asks them with the python it knows
+      # is there.
       - name: what this job thinks the workspace is
         run: |
           set -u
