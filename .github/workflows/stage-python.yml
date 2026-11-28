@@ -164,68 +164,79 @@ jobs:
           echo "DAEMON_WORK=$DAEMON_WORK (the daemon's name for the same directory)"
           ls -ld "$WORK"
 
-      - name: pull a rootfs tarball, when the leg names one
-        # A MICROVM BOOTS A KERNEL, AN INITRAMFS AND A DISK, AND THE THREE ARE ONE TARBALL because
-        # `oci-push` mirrors one file. Every other stage pulls a single `.qcow2`; this is the other
-        # shape, and it is a matrix field rather than a new input so a leg says which it is.
+      - name: prepare - build this leg's files and publish each to its own tag
+        # THE ONLY STAGE THAT TALKS TO UPSTREAM. Every other step reads ghcr, and this is where the
+        # bytes come from. A leg that sets `prepare` runs a plain `python3` - NOT the machine runner,
+        # because a rootfs is built with `chroot`, `apk` and `mke2fs -d` on a directory and a daemon
+        # that started a qemu here would be a machine nothing uses.
         #
-        # THE FILES LAND IN `$WORK` WITH THE NAMES THE SCRIPT'S ARGV USES (`alpine.qcow2`,
-        # `alpine-vmlinuz`, `alpine-initramfs`), because a microvm's kernel is passed to qemu by
-        # path and a wrong name is `qemu: could not load kernel`.
-        # A MATRIX FIELD A LEG DOES NOT SET IS `null`, AND `!= ''` IS NOT ENOUGH TO EXCLUDE IT -
-        # the existing legs in this repository compare `matrix.seed != ''` and rely on the same
-        # coercion, so this matches them rather than inventing a second check.
-        if: matrix.rootfs
+        #   "prepare": "alpine-microvm/steps/prepare.py"
+        #
+        # THE CONTRACT IS `async def prepare(work)`, so a leg with three files pushes them at once.
+        # `easyvm.assets.push_many` runs them with `gather`, and the kernel's 12 MiB does not wait
+        # behind the disk's 70.
+        if: matrix.prepare
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          EASYVM_PUBLISH_REPOSITORY: ${{ inputs.publish_repository || github.repository }}
         run: |
           set -eu
-          tag="${{ matrix.rootfs }}"
-          file="$tag.tar"
-          script="$WORK/.github/pull-artifact.sh"
-          [ -f "$script" ] || {
-            echo "::error::this repository has no .github/pull-artifact.sh"
-            exit 1
-          }
-          repo="$(printf '%s' '${{ inputs.disks_repository }}' | tr '[:upper:]' '[:lower:]')"
-          echo "=== pull $tag (a tarball of the files a microvm boots)"
-          sh "$script" ghcr.io "$repo" "$tag" "$WORK/$file" || {
-            echo "::error::$tag is not in $repo"
-            exit 1
-          }
-          tar -xf "$WORK/$file" -C "$WORK"
-          rm -f "$WORK/$file"
-          ls -l "$WORK"/*.qcow2 "$WORK"/*vmlinuz* "$WORK"/*initramfs* 2>/dev/null || ls -l "$WORK"
+          script="$WORK/${{ matrix.prepare }}"
+          [ -f "$script" ] || { echo "::error::no prepare script at $script"; exit 1; }
+          echo "=== prepare: ${{ matrix.prepare }}"
+          python3 "$script" --work "$WORK"
+          ls -l "$WORK" | head -20
 
-      - name: pull the input disk
-        # AN INSTALL HAS NO INPUT. Every other leg pulls the disk the leg before it published, and
-        # THE SCRIPT THAT DOES IT IS THE CALLER'S - `.github/pull-artifact.sh`, the same one
-        # `stage.yml` uses, because it resumes a reset blob with `Range:` and `oras pull` does not.
+      - name: pull the files this leg boots from ghcr - and nothing else
+        # THE INSTALL STAGE ONLY EVER READS ghcr. It does NOT fall back to a vendor URL: a leg's
+        # bytes are what this organisation published, so "the build worked yesterday and the vendor
+        # deleted the ISO" is a failure the pipeline SHOWS rather than papers over.
         #
-        # THE DESTINATION IS `$WORK/disk.qcow2`, WHICH THE DAEMON CALLS `/work/disk.qcow2`. Both are
-        # the same bytes; a script names the second in its qemu argv.
-        if: matrix.pull != ''
+        # `matrix.assets` IS A MAP, filename -> tag, and every file is fetched AT ONCE:
+        #
+        #   "assets": {"alpine-vmlinuz":   "rootfs-alpine-vmlinuz",
+        #              "alpine-initramfs": "rootfs-alpine-initramfs",
+        #              "alpine.qcow2":     "rootfs-alpine-disk"}
+        #   "assets": {"ubuntu.iso":       "iso-ubuntu-desktop"}
+        #
+        # THE FILENAME IS WHAT THE SCRIPT ASKS FOR and the tag is where it lives. They differ on
+        # purpose: a tag cannot carry a suffix, and a kernel is passed to qemu by path, so a wrong
+        # name is `qemu: could not load kernel`.
+        #
+        # ONE FILE PER TAG IS THE RULE, so a microvm fetches three rather than untarring one. A tar
+        # existed because `oras` was invoked per FILE; a manifest is a list of layers, so it bought
+        # nothing but a second copy of the bytes on disk.
+        if: matrix.assets
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          EASYVM_ASSETS: ${{ toJSON(matrix.assets) }}
+          EASYVM_ASSETS_REPOSITORY: ${{ inputs.disks_repository }}
         run: |
           set -eu
-          tag="${{ matrix.pull }}"
-          [ -n "$tag" ] || exit 0
-          script="$WORK/.github/pull-artifact.sh"
-          [ -f "$script" ] || {
-            echo "::error::this repository has no .github/pull-artifact.sh, which this stage needs"
-            echo "::error::to read the package. Copy it from easydev-org/easyvm."
-            exit 1
-          }
-          echo "=== pull $tag"
-          sh "$script" ghcr.io \
-             "$(printf '%s' '${{ inputs.disks_repository }}' | tr '[:upper:]' '[:lower:]')" \
-             "$tag" "$WORK/disk.qcow2" || {
-            echo "::error::$tag is not in the package. This leg pulls the disk the leg before it"
-            echo "::error::published; a missing tag here means THAT job published nothing."
-            exit 1
-          }
-          ls -l "$WORK"/*.qcow2
+          python3 - <<'PY'
+          import asyncio, json, os, pathlib, sys
+          from easyvm.assets import MissingAsset, pull_many
+          from easyvm.oci import Registry
+
+          wanted = json.loads(os.environ["EASYVM_ASSETS"])
+          if not wanted:
+              print("this leg names no assets"); sys.exit(0)
+          repo = os.environ["EASYVM_ASSETS_REPOSITORY"].lower()
+          reg = Registry("ghcr.io", repo, token=os.environ.get("GITHUB_TOKEN", ""))
+          work = pathlib.Path(os.environ["WORK"])
+          print("=== pull %d file(s) from %s, at once" % (len(wanted), repo))
+          try:
+              paths = asyncio.run(pull_many(reg, wanted, work))
+          except MissingAsset as e:
+              print("::error::%s" % e, file=sys.stderr)
+              print("::error::the install stage reads ONLY ghcr. If a tag is missing, the PREPARE "
+                    "stage for this distribution published nothing - read ITS log, not this one.",
+                    file=sys.stderr)
+              sys.exit(1)
+          for name, p in paths.items():
+              print("  %s: %d MiB" % (name, p.stat().st_size >> 20))
+          PY
+          ls -l "$WORK" | head -20
 
       - name: put an ssh server in the disk before it boots
         if: matrix.seed != '' && matrix.seed != 'false'
