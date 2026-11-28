@@ -306,6 +306,38 @@ jobs:
               --var user="${{ inputs.user }}" \
               --var password="${{ inputs.password }}"
 
+      - name: why qemu would not start, and what it said
+        # QEMU'S OWN STDERR GOES TO THE DAEMON CONTAINER, WHICH IS A `services:` SIBLING - so nothing
+        # it printed appears in the job log, and a boot that fails says only "qemu exited before its
+        # QMP socket appeared". MEASURED on run 46180526634: the message named three possible causes
+        # and none of them was visible.
+        #
+        # THE DAEMON IS ASKED FOR ITS STATE FIRST, because it is the only place a boot failure is
+        # recorded in the engine's own words, and then the console file is printed - a guest that
+        # started and died has its last minutes there.
+        if: always()
+        run: |
+          set -u
+          echo "=== the daemon's own view ==="
+          python3 - <<'PY' || true
+          import json, urllib.request
+          try:
+              body = urllib.request.urlopen("http://daemon:8080/api/state", timeout=10).read()
+              st = json.loads(body).get("state", {})
+              for k in ("status", "message", "error", "step", "ssh_ready"):
+                  if st.get(k) is not None:
+                      print("  %-12s %r" % (k, st[k]))
+              q = st.get("qemu") or {}
+              print("  qemu         running=%r pid=%r phase=%r"
+                    % (q.get("running"), q.get("pid"), q.get("phase")))
+          except Exception as e:
+              print("  (the daemon did not answer: %s)" % e)
+          PY
+          echo "=== console.log (the guest's own words) ==="
+          tail -40 "$WORK/console.log" 2>/dev/null || echo "  (no console.log)"
+          echo "=== anything qemu wrote into the work directory ==="
+          ls -l "$WORK"/*.log 2>/dev/null || true
+
       - name: what it produced
         if: always()
         run: |
