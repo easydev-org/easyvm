@@ -353,6 +353,23 @@ jobs:
             printf '%s: %s MiB\n' "$f" "$(( $(stat -c %s "$f") >> 20 ))"
           done
 
+      - name: upload the recording, EVEN WHEN THE LEG FAILED
+        # A FAILED LEG MUST LEAVE A VIDEO. The recording is the only evidence of WHAT THE SCREEN SHOWED
+        # while a wait printed the same number for ninety seconds - and this file used to upload
+        # nothing, so every failure had to be diagnosed from log lines alone. MEASURED: a leg that
+        # stopped on 0.0341 left no mp4 at all, and the frames the daemon had sampled were deleted
+        # with the runner.
+        #
+        # `if: always()` IS THE POINT: the step above this one exits non-zero on a real failure, and a
+        # plain upload step would be skipped exactly when it is worth most.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-video
+          path: ${{ github.workspace }}/*.mp4
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: the disk is worth publishing
         # THE DECISION, AND THE FLOOR THAT MAKES IT MEAN SOMETHING. `qemu-img create` writes a
         # 197,632-byte header, so a script whose every click missed still produces a file `-s`
