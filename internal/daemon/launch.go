@@ -360,9 +360,17 @@ func (r *recording) run(drv *Driver, fps int) {
 	if fps <= 0 {
 		fps = 1
 	}
-	// THE FIRST FRAME SETS THE SIZE, because ffmpeg fixes the stream size at the first file it reads
-	// and qemu draws 640x480 at the firmware then 1920x1080 at the desktop. The scale/pad filter
-	// below normalises every later frame into that size instead of the other way round.
+	// THE LARGEST FRAME SETS THE SIZE, NOT THE FIRST ONE.
+	//
+	// MEASURED, and it is the bug that made every reference picture unusable: the FIRST frame is
+	// qemu's firmware, which draws at 1280x800 (or 640x480), while the guest - once its driver has
+	// taken the virtio-gpu EDID - draws at 1920x1080. Sizing the whole video from the FIRST frame
+	// meant a 1920x1080 install was recorded at 1280x800 with every later frame SQUASHED into it, so
+	// the mp4 could never be a source for a page picture: an identical screen differed by 0.12.
+	//
+	// The sampling loop below already collects the frames; this only has to know the biggest size any
+	// of them has before it encodes. The first frame is read here to fail EARLY when the machine never
+	// came up, and the real size is taken from the frames at encode time.
 	first, err := drv.Frame()
 	if err != nil {
 		r.err = fmt.Errorf("the first frame could not be captured: %v", err)
@@ -394,8 +402,15 @@ func (r *recording) run(drv *Driver, fps int) {
 				continue
 			}
 			frames = append(frames, f.Path())
+			fw, fh := f.Size()
 			r.mu.Lock()
 			r.frames = len(frames)
+			// THE LARGEST FRAME SO FAR. A guest that starts at the firmware's 1280x800 and moves to
+			// 1920x1080 when its driver loads must be RECORDED at 1920x1080 - the smaller size would
+			// squash every later frame, and the video is the evidence a failure is read from.
+			if fw > r.width || fh > r.height {
+				r.width, r.height = fw, fh
+			}
 			r.mu.Unlock()
 		}
 	}
