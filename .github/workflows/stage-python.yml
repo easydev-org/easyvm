@@ -262,8 +262,12 @@ jobs:
           max_bytes: "60000"
           command: |
             set -eu
-            disk="$WORK/disk.qcow2"
-            [ -s "$disk" ] || { echo "::error::no disk at $disk to seed"; exit 1; }
+            # RAW FIRST, THEN QCOW2: the install legs write `disk.raw` now. `-s` is the wrong test
+            # for either of them - a sparse raw file is never empty - so the file's existence is
+            # what is asked here, and `seed-ssh.sh` itself refuses a disk with no root filesystem.
+            disk="$WORK/disk.raw"
+            [ -f "$disk" ] || disk="$WORK/disk.qcow2"
+            [ -f "$disk" ] || { echo "::error::no disk at $WORK/disk.raw or disk.qcow2 to seed"; exit 1; }
             script="$WORK/scripts/seed-ssh.sh"
             [ -f "$script" ] || { echo "::error::this repository has no scripts/seed-ssh.sh"; exit 1; }
             sh "$script" "$disk" "${{ matrix.seed-family || 'apt' }}"
@@ -348,9 +352,13 @@ jobs:
         run: |
           set -u
           ls -l "$WORK" || true
-          for f in "$WORK"/*.qcow2; do
+          # EVERY DISK, RAW OR NOT, AND WITH ITS ALLOCATED SIZE. `ls -l` shows the apparent size of
+          # a sparse file, which for a raw disk is the whole virtual size whether the installer wrote
+          # one byte or ten gigabytes - so the number that says whether anything happened is `du`.
+          for f in "$WORK"/*.raw "$WORK"/*.qcow2; do
             [ -e "$f" ] || continue
-            printf '%s: %s MiB\n' "$f" "$(( $(stat -c %s "$f") >> 20 ))"
+            printf '%s: %s MiB allocated of %s MiB apparent\n' \
+              "$f" "$(( $(du -B1 "$f" | cut -f1) >> 20 ))" "$(( $(stat -c %s "$f") >> 20 ))"
           done
 
       - name: upload the recording, EVEN WHEN THE LEG FAILED
@@ -383,24 +391,42 @@ jobs:
           retention-days: 7
 
       - name: the disk is worth publishing
-        # THE DECISION, AND THE FLOOR THAT MAKES IT MEAN SOMETHING. `qemu-img create` writes a
-        # 197,632-byte header, so a script whose every click missed still produces a file `-s`
-        # accepts; the floor is what stops it being published as an installed system.
+        # THE DECISION, AND THE FLOOR THAT MAKES IT MEAN SOMETHING.
+        #
+        # = THE FLOOR MUST READ THE ALLOCATED SIZE, NOT `stat -c %s` ==========================
+        #
+        # THE DISKS THIS REPOSITORY PUBLISHES ARE SPARSE RAW FILES. `truncate -s 64G disk.raw`
+        # claims 64 GiB and occupies nothing; a qcow2 on top of a guest's own copy-on-write
+        # filesystem is two layers of CoW and every write pays twice, so raw is what is used.
+        #
+        # THAT BREAKS BOTH TESTS THIS STEP USED TO MAKE. MEASURED:
+        #
+        #     truncate -s 64G disk.raw    ->  `-s` is TRUE and `stat -c %s` is 68719476736
+        #
+        # so `[ ! -s "$out" ]` never fires and the floor compares 64 GiB against 512 MiB and
+        # always passes - INCLUDING ON A DISK THE INSTALLER NEVER WROTE. The floor would have
+        # silently stopped protecting anything, which is the one thing it exists for.
+        #
+        # `du -B1` reports the blocks actually allocated, which is what `ls -l` cannot and what
+        # moves while an install writes.
         if: always() && matrix.out != '' && matrix.publish != ''
         run: |
           set -eu
           out="$WORK/${{ matrix.out }}"
-          if [ ! -s "$out" ]; then
+          if [ ! -f "$out" ]; then
             echo "no disk at $out to publish (the script may not write one)"
             exit 0
           fi
           floor="${{ matrix.floor_mb || inputs.disk_floor_mb }}"
           case "$floor" in ''|*[!0-9]*) floor=512 ;; esac
-          size=$(stat -c %s "$out")
+          size=$(du -B1 "$out" | cut -f1)
+          apparent=$(stat -c %s "$out")
+          echo "allocated: $((size >> 20)) MiB of $((apparent >> 20)) MiB apparent"
           if [ "$size" -lt $((floor * 1024 * 1024)) ]; then
-            echo "::error::$out is $size bytes, below the ${floor} MiB floor for an installed system."
-            echo "::error::This is a qcow2 header with nothing written to it - the walkthrough's"
-            echo "::error::clicks did not reach the installer's disk."
+            echo "::error::$out allocates $((size >> 20)) MiB, below the ${floor} MiB floor for an"
+            echo "::error::installed system. It is a sparse file of $((apparent >> 20)) MiB whose"
+            echo "::error::blocks were never written - the walkthrough's clicks did not reach the"
+            echo "::error::installer's disk."
             exit 1
           fi
           echo "tag=${{ matrix.publish }}" >> "$GITHUB_ENV"
