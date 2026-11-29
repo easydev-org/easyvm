@@ -70,9 +70,11 @@ on:
         type: string
         default: ""
       disk_gb:
-        description: "free GB this leg needs"
+        description: >-
+          the disk this leg creates, in GiB. 128 is what every Linux leg ships - a walk's own `size`
+          line is the FLOOR its installer needs, not the size that gets published.
         type: string
-        default: "40"
+        default: "128"
       password:
         description: "the guest account's password"
         type: string
