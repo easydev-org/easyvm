@@ -363,6 +363,36 @@ jobs:
               "$f" "$(( $(du -B1 "$f" | cut -f1) >> 20 ))" "$(( $(stat -c %s "$f") >> 20 ))"
           done
 
+      - name: gather the evidence into ONE directory
+        # THE UPLOAD BELOW USED TO LIST FIVE WILDCARDS UNDER TWO ROOTS, and `upload-artifact` refuses
+        # that shape: MEASURED on run 46308521230, its own log says
+        #
+        #     Multiple search paths detected. Calculating the least common ancestor of all paths
+        #     The least common ancestor is /. This will be the root directory of the artifact
+        #     .../page-*.png. No artifacts will be uploaded.
+        #
+        # - it found no files at the runner's root, and `if-no-files-found: warn` made that a warning,
+        # so EVERY failed leg for two days uploaded nothing and each diagnosis had to be made from log
+        # lines alone. Two of those diagnoses were wrong for exactly that reason.
+        #
+        # SO THE FILES ARE MOVED FIRST, AND ONE DIRECTORY IS UPLOADED. A copy cannot lose what the run
+        # wrote, and neither glob is passed to the action at all.
+        if: always()
+        run: |
+          set -u
+          ev="$WORK/evidence"
+          rm -rf "$ev"
+          mkdir -p "$ev"
+          for d in "$WORK" "$GITHUB_WORKSPACE"; do
+            [ -d "$d" ] || continue
+            cp -f "$d"/page-*.png       "$ev"/ 2>/dev/null || true
+            cp -f "$d"/screen-at-failure.png "$ev"/ 2>/dev/null || true
+            cp -f "$d"/*.log            "$ev"/ 2>/dev/null || true
+            cp -f "$d"/*.mp4            "$ev"/ 2>/dev/null || true
+          done
+          echo "collected $(ls -1 "$ev" | wc -l) file(s) into $ev"
+          ls -l "$ev" || true
+
       - name: upload the recording, EVEN WHEN THE LEG FAILED
         # A FAILED LEG MUST LEAVE A VIDEO. The recording is the only evidence of WHAT THE SCREEN SHOWED
         # while a wait printed the same number for ninety seconds - and this file used to upload
@@ -376,19 +406,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}-video
-          # `env.WORK` IS THE NAME THE STEPS THEMSELVES USE, and `github.workspace` in this container
-          # job resolves to a different prefix than the one the runner reports - MEASURED: the file
-          # was at /home/runner/work/... on the host and the steps write /__w/... inside the container,
-          # so an artifact step keyed only on `github.workspace` uploaded nothing.
-          # BOTH ARE LISTED, WITH WILDCARDS, because that is what makes the upload independent of
-          # which prefix this job happens to see.
-          path: |
-            ${{ env.WORK }}/*.mp4
-            ${{ env.WORK }}/screen-at-failure.png
-            ${{ env.WORK }}/page-*.png
-            ${{ github.workspace }}/*.mp4
-            ${{ github.workspace }}/screen-at-failure.png
-            ${{ github.workspace }}/page-*.png
+          # ONE DIRECTORY AND NO WILDCARD, because that is the only shape this action accepts from a
+          # container job. See the `gather the evidence` step above for the measured failure: listing
+          # wildcards under two different roots made it compute `/` as their least common ancestor and
+          # upload nothing, while `if-no-files-found: warn` kept the job green.
+          path: ${{ env.WORK }}/evidence
           if-no-files-found: warn
           retention-days: 7
 
