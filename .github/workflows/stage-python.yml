@@ -366,11 +366,19 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}-video
+          # `env.WORK` IS THE NAME THE STEPS THEMSELVES USE, and `github.workspace` in this container
+          # job resolves to a different prefix than the one the runner reports - MEASURED: the file
+          # was at /home/runner/work/... on the host and the steps write /__w/... inside the container,
+          # so an artifact step keyed only on `github.workspace` uploaded nothing.
+          # BOTH ARE LISTED, WITH WILDCARDS, because that is what makes the upload independent of
+          # which prefix this job happens to see.
           path: |
+            ${{ env.WORK }}/*.mp4
+            ${{ env.WORK }}/screen-at-failure.png
+            ${{ env.WORK }}/page-*.png
             ${{ github.workspace }}/*.mp4
-            ${{ github.workspace }}/page-*.png
-            ${{ github.workspace }}/last-frame.png
             ${{ github.workspace }}/screen-at-failure.png
+            ${{ github.workspace }}/page-*.png
           if-no-files-found: warn
           retention-days: 7
 
