@@ -370,6 +370,7 @@ jobs:
             ${{ github.workspace }}/*.mp4
             ${{ github.workspace }}/page-*.png
             ${{ github.workspace }}/last-frame.png
+            ${{ github.workspace }}/screen-at-failure.png
           if-no-files-found: warn
           retention-days: 7
 
