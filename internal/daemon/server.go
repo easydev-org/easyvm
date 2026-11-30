@@ -589,6 +589,16 @@ func (d *Daemon) handle(req Request) Response {
 		// no trace of it, which is how a person's own clicks came to be missing from the record of
 		// their own run.
 		return d.withDriver("click", func(drv *Driver) error { return drv.Click(x, y) })
+	case protocol.CommandDrag:
+		x1, y1, err := xyOf("drag", req)
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		if req.X2 == nil || req.Y2 == nil {
+			return Response{OK: false, Error: "`drag` needs x2 and y2 as well as x and y"}
+		}
+		x2, y2 := *req.X2, *req.Y2
+		return d.withDriver("drag", func(drv *Driver) error { return drv.Drag(x1, y1, x2, y2) })
 	case protocol.CommandDouble:
 		x, y, err := xyOf("double-click", req)
 		if err != nil {

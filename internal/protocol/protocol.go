@@ -182,6 +182,9 @@ type Request struct {
 	// WITH `*int` the daemon can refuse `nil` BY NAME, and `0` still means the corner.
 	X    *int   `json:"x,omitempty"`
 	Y    *int   `json:"y,omitempty"`
+	// X2 AND Y2 ARE THE DRAG'S DESTINATION - absent for click and double, required for drag.
+	X2   *int   `json:"x2,omitempty"`
+	Y2   *int   `json:"y2,omitempty"`
 	Key  string `json:"key,omitempty"`
 	Text string `json:"text,omitempty"`
 
@@ -287,6 +290,12 @@ const (
 	// surface: what a person at the console does, reachable over the socket so a browser can do it.
 	CommandClick      = "click"
 	CommandDouble     = "double"
+	// CommandDrag presses at (X,Y), walks the pointer to (X2,Y2) and releases - what a person does
+	// to put a window somewhere. MEASURED need: manjaro's installer window was 799 px wide on one
+	// run and 1025 on the next, popos' card 640 then 851 then 916, and no photograph of a window
+	// survives its own size changing. Moving it first makes every later picture a picture of ONE
+	// geometry.
+	CommandDrag       = "drag"
 	CommandKey        = "key"
 	CommandType       = "type"
 	CommandScreenshot = "screenshot"

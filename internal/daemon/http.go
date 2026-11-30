@@ -120,6 +120,7 @@ func (d *Daemon) ServeHTTP(opts HTTPServeOptions) error {
 	mux.HandleFunc("/screen.png", d.handleScreenPNG)
 	mux.HandleFunc("/api/click", d.handleClick)
 	mux.HandleFunc("/api/double", d.handleDouble)
+	mux.HandleFunc("/api/drag", d.handleDrag)
 	mux.HandleFunc("/api/key", d.handleKey)
 	mux.HandleFunc("/api/type", d.handleType)
 	// EVERY OTHER COMMAND, INCLUDING `run` AND `create`, ARRIVES HERE with the whole Request. A
@@ -256,11 +257,16 @@ func (d *Daemon) handlePointer(w http.ResponseWriter, r *http.Request, command s
 	// thing this layer knows is `OK:false`, which it maps to 409. "Your request did not carry a
 	// coordinate" is a 400 and "there is no machine to click" is a 409, and a caller retrying on 409
 	// would retry forever on a body that will never have an x in it.
-	if command == protocol.CommandClick || command == protocol.CommandDouble {
+	if command == protocol.CommandClick || command == protocol.CommandDouble ||
+		command == protocol.CommandDrag {
 		if _, _, err := xyOf(command, req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+	}
+	if command == protocol.CommandDrag && (req.X2 == nil || req.Y2 == nil) {
+		http.Error(w, "`drag` needs x2 and y2 as well as x and y", http.StatusBadRequest)
+		return
 	}
 	respond(w, r, d.handle(req))
 }
@@ -271,6 +277,10 @@ func (d *Daemon) handleClick(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) handleDouble(w http.ResponseWriter, r *http.Request) {
 	d.handlePointer(w, r, protocol.CommandDouble)
+}
+
+func (d *Daemon) handleDrag(w http.ResponseWriter, r *http.Request) {
+	d.handlePointer(w, r, protocol.CommandDrag)
 }
 
 func (d *Daemon) handleKey(w http.ResponseWriter, r *http.Request) {

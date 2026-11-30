@@ -515,6 +515,55 @@ func (c *Conn) Click(x, y int) error {
 	return c.button(raw.InputButtonLeft, false)
 }
 
+// Drag moves the pointer to (x1, y1), presses, WALKS IT to (x2, y2) in steps, and releases.
+//
+// = WHY A WINDOW HAS TO BE MOVED RATHER THAN MEASURED AROUND ==========================
+//
+// MEASURED on manjaro, on three runs of ONE commit, on the SAME page: the installer's own
+// window sat at y 191..889 in all three and its WIDTH was 799 in one and 1025 in the other
+// two - and the two wide ones were byte-identical outside the clock. So the picture was
+// right and the WINDOW was a different size, which no photograph of it can survive: the
+// panel is centred, the text reflows, and every coordinate measured on one is wrong on the
+// other.
+//
+// THE SAME MEASUREMENT ON POPOS: the language card's width went 640 -> 851 -> 916 across
+// four runs. A fixed rectangle cannot describe a window whose size is chosen at runtime.
+//
+// A PERSON SOLVES THIS BY PUTTING THE WINDOW WHERE THEY WANT IT. This is the same move:
+// press on the title bar, walk, release. Everything downstream - the reference pictures,
+// the rectangles, the click coordinates - is then taken against ONE window geometry.
+//
+// THE STEPS MATTER. A single abs report from (x1,y1) to (x2,y2) is a TELEPORT as far as the
+// window manager's drag logic is concerned, and mutter and kwin both decide "this is a drag"
+// from a sequence of motion while the button is held. Eight steps is enough for both.
+func (c *Conn) Drag(x1, y1, x2, y2 int, steps int) error {
+	if steps < 2 {
+		steps = 2
+	}
+	if err := c.moveTo(x1, y1); err != nil {
+		return fmt.Errorf("drag: %w", err)
+	}
+	if err := c.button(raw.InputButtonLeft, true); err != nil {
+		return fmt.Errorf("drag press: %w", err)
+	}
+	// A BEAT BETWEEN PRESS AND THE FIRST MOTION, because a window manager that sees both in
+	// one report may treat it as a click on the title bar rather than the start of a drag.
+	time.Sleep(120 * time.Millisecond)
+	for i := 1; i <= steps; i++ {
+		x := x1 + (x2-x1)*i/steps
+		y := y1 + (y2-y1)*i/steps
+		if err := c.moveTo(x, y); err != nil {
+			_ = c.button(raw.InputButtonLeft, false)
+			return fmt.Errorf("drag to (%d, %d): %w", x, y, err)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	// THE RELEASE IS ITS OWN REQUEST for the reason Click gives: a widget that polls has to see
+	// the button DOWN, and a release in the same report as the last motion can be read as up/up.
+	time.Sleep(80 * time.Millisecond)
+	return c.button(raw.InputButtonLeft, false)
+}
+
 // DoubleClick moves once and presses twice. Moving between the presses would make it two clicks in
 // two places, which is the bug the separate `double:` key exists to avoid.
 func (c *Conn) DoubleClick(x, y int) error {

@@ -447,6 +447,23 @@ func (d *Driver) click(x, y int) error {
 	return d.qmpRetry(func(conn *qmp.Conn) error { return conn.Click(x, y) })
 }
 
+// Drag presses at (x1,y1), walks to (x2,y2) and releases - THE WINDOW-MANAGER GESTURE A PERSON
+// USES TO PUT A WINDOW SOMEWHERE. See qmp.Conn.Drag for the measurement that made it necessary:
+// the same installer window was 799 px wide on one run and 1025 on the next, and every coordinate
+// measured against one is wrong on the other.
+const dragSteps = 8
+
+func (d *Driver) Drag(x1, y1, x2, y2 int) error {
+	started := time.Now()
+	err := d.qmpRetry(func(conn *qmp.Conn) error { return conn.Drag(x1, y1, x2, y2, dragSteps) })
+	var ok *bool
+	if err == nil {
+		ok = okPtr(true)
+	}
+	d.auditCall(journal.CallClick, fmt.Sprintf("%d,%d -> %d,%d drag", x1, y1, x2, y2), started, ok, err, "")
+	return err
+}
+
 func (d *Driver) DoubleClick(x, y int) error {
 	started := time.Now()
 	err := d.doubleClick(x, y)
