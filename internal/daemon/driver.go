@@ -464,6 +464,21 @@ func (d *Driver) Drag(x1, y1, x2, y2 int) error {
 	return err
 }
 
+// Move puts the pointer at (x, y) and presses nothing.
+//
+// THE AUDIT SAYS `move`, NOT `click`, because that is what it is: a reader of the record must be
+// able to tell a pointer that passed over a control from one that pressed it.
+func (d *Driver) Move(x, y int) error {
+	started := time.Now()
+	err := d.qmpRetry(func(conn *qmp.Conn) error { return conn.Move(x, y) })
+	var ok *bool
+	if err == nil {
+		ok = okPtr(true)
+	}
+	d.auditCall(journal.CallClick, fmt.Sprintf("%d,%d move", x, y), started, ok, err, "")
+	return err
+}
+
 func (d *Driver) DoubleClick(x, y int) error {
 	started := time.Now()
 	err := d.doubleClick(x, y)

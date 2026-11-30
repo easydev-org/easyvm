@@ -589,6 +589,17 @@ func (d *Daemon) handle(req Request) Response {
 		// no trace of it, which is how a person's own clicks came to be missing from the record of
 		// their own run.
 		return d.withDriver("click", func(drv *Driver) error { return drv.Click(x, y) })
+	// A MOVE PRESSES NOTHING, WHICH IS WHY IT EXISTS.
+	//
+	// MEASURED on cachyos run 46476529479: a wait that CLICKED the desktop centre forty times
+	// opened Firefox, and the leg then drove a browser instead of its installer. A caller that
+	// wants to keep a session awake wants the pointer to pass over the screen, not to press it.
+	case protocol.CommandMove:
+		x, y, err := xyOf("move", req)
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return d.withDriver("move", func(drv *Driver) error { return drv.Move(x, y) })
 	case protocol.CommandDrag:
 		x1, y1, err := xyOf("drag", req)
 		if err != nil {

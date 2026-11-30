@@ -296,6 +296,9 @@ const (
 	// survives its own size changing. Moving it first makes every later picture a picture of ONE
 	// geometry.
 	CommandDrag       = "drag"
+	// CommandMove moves the pointer and presses NOTHING - the only input that keeps a session
+	// awake without any risk of activating whatever is under it.
+	CommandMove = "move"
 	CommandKey        = "key"
 	CommandType       = "type"
 	CommandScreenshot = "screenshot"

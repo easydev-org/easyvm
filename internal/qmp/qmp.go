@@ -536,6 +536,18 @@ func (c *Conn) Click(x, y int) error {
 // THE STEPS MATTER. A single abs report from (x1,y1) to (x2,y2) is a TELEPORT as far as the
 // window manager's drag logic is concerned, and mutter and kwin both decide "this is a drag"
 // from a sequence of motion while the button is held. Eight steps is enough for both.
+// Move puts the pointer at (x, y) WITHOUT PRESSING ANYTHING.
+//
+// THIS IS WHAT A KEEP-AWAKE HAS TO BE. MEASURED on cachyos run 46476529479: a live-desktop wait
+// that clicked the middle of the screen forty times opened FIREFOX - the frame the leg saved is a
+// browser with four tabs - and every later click went to the browser instead of the installer.
+// A pointer that MOVES keeps a session awake exactly as well and cannot press a control, because
+// no button is ever sent.
+func (c *Conn) Move(x, y int) error {
+	return c.moveTo(x, y)
+}
+
+
 func (c *Conn) Drag(x1, y1, x2, y2 int, steps int) error {
 	if steps < 2 {
 		steps = 2
