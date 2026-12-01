@@ -39,7 +39,7 @@ name: stage-python
 # This file first carried a `git clone`, on the belief that a `uses:` step cannot run in an image
 # with no node. A real `stage.yml` leg on the same kind of image disproved it - run 46155895842, job
 # step 3, `Run actions/checkout@v4 -> success`, with no node in the container - so the repository's
-# own files (a walkthrough `.py`, `scripts/seed-ssh.sh`, `.github/pull-artifact.sh`) come from the
+# own files (a walkthrough `.py`, `scripts/seed.py`, `.github/pull-artifact.sh`) come from the
 # action and nothing here has to fetch them.
 
 on:
@@ -149,7 +149,7 @@ jobs:
         # 46155895842, job step 3) shows `Run actions/checkout@v4 -> success` with no node in the
         # container. GitHub runs the action's entrypoint itself rather than from the image.
         #
-        # SO THE REPOSITORY'S OWN FILES ARE HERE FOR FREE: a walkthrough `.py`, `scripts/seed-ssh.sh`,
+        # SO THE REPOSITORY'S OWN FILES ARE HERE FOR FREE: a walkthrough `.py`, `scripts/seed.py`,
         # `.github/pull-artifact.sh`.
 
       - name: the two containers, and the two names of one directory
@@ -266,14 +266,32 @@ jobs:
             set -eu
             # RAW FIRST, THEN QCOW2: the install legs write `disk.raw` now. `-s` is the wrong test
             # for either of them - a sparse raw file is never empty - so the file's existence is
-            # what is asked here, and `seed-ssh.sh` itself refuses a disk with no root filesystem.
+            # what is asked here, and `seed.py` itself refuses a disk with no root filesystem.
             disk="$WORK/disk.raw"
             [ -f "$disk" ] || disk="$WORK/disk.qcow2"
             [ -f "$disk" ] || { echo "::error::no disk at $WORK/disk.raw or disk.qcow2 to seed"; exit 1; }
-            script="$WORK/scripts/seed-ssh.sh"
-            [ -f "$script" ] || { echo "::error::this repository has no scripts/seed-ssh.sh"; exit 1; }
-            sh "$script" "$disk" "${{ matrix.seed-family || 'apt' }}"
-            qemu-img info "$disk" | grep -E 'virtual size|disk size'
+            script="$WORK/scripts/seed.py"
+            [ -f "$script" ] || { echo "::error::this repository has no scripts/seed.py"; exit 1; }
+            # = THE SEED IS TOLD EVERYTHING A FINISHED DISK SHOULD HAVE ==================
+            #
+            # The two arguments it used to get (disk, family) left the hostname `easyvm`, the time
+            # zone and locale at their defaults, and NO password at all. A leg whose smoke-ssh
+            # checks `hostname == easyvm-<distro>` and `password == vmpass` cannot be set up by a
+            # script that is never told the distro or the password.
+            #
+            #   $1 disk        $2 family       $3 hostname      $4 timezone     $5 locale
+            #   $6 user        $7 dns          $8 password
+            #
+            # A leg overrides any of them with `seed-hostname` / `seed-timezone` / `seed-locale` /
+            # `seed-password`; the defaults are the ones every leg shares.
+            PYTHONUNBUFFERED=1 python3 "$script" "$disk" "${{ matrix.seed-family || 'apt' }}" \
+                "${{ matrix.seed_hostname || format('easyvm-{0}', matrix.name) }}" \
+                "${{ matrix.seed_timezone || 'UTC' }}" \
+                "${{ matrix.seed_locale || 'en_US.UTF-8' }}" \
+                "${{ inputs.user || 'vmuser' }}" \
+                "172.30.0.1" \
+                "${{ matrix.seed_password || inputs.password || 'vmpass' }}"
+            qemu-img info "$disk" | grep -E 'virtual size|disk size|file format'
 
       - name: run the walkthrough
         # THE SCRIPT IS THE STAGE, AND IT IS STREAMED, because it is the step that runs for up to
