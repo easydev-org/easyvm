@@ -517,7 +517,7 @@ func (d *Daemon) requestShutdown() {
 // handle answers one request.
 func (d *Daemon) handle(req Request) Response {
 	switch req.Command {
-	case "status", "state":
+	case protocol.CommandState, "status":
 		st := d.snapshot()
 		return Response{OK: true, State: &st}
 
@@ -532,6 +532,8 @@ func (d *Daemon) handle(req Request) Response {
 		return d.sshOne(req)
 	case protocol.CommandQGA:
 		return d.qgaOne(req)
+	case protocol.CommandADB:
+		return d.adbOne(req)
 	case protocol.CommandStartRecording:
 		return d.startRecording(req)
 	case protocol.CommandStopRecording:
@@ -543,7 +545,7 @@ func (d *Daemon) handle(req Request) Response {
 	case protocol.CommandDestroy:
 		return d.destroySandbox()
 
-	case "stop":
+	case protocol.CommandStop:
 		d.mu.Lock()
 		ex := d.ex
 		d.stopping = true
@@ -600,6 +602,42 @@ func (d *Daemon) handle(req Request) Response {
 			return Response{OK: false, Error: err.Error()}
 		}
 		return d.withDriver("move", func(drv *Driver) error { return drv.Move(x, y) })
+	// = THE MACHINE'S OWN CONTROLS ==========================================================
+	//
+	// `acpi`, `facts` and `snapshot` were reachable from the walkthrough language as `acpi: power`,
+	// `acpi: reset`, `facts:` and `snapshot:`, and NOT from the socket the Python walkthroughs use.
+	// MEASURED need: macOS 26's first boot does not proceed until the firmware sees an ACPI reset,
+	// and a caller had no way to send one - `reset` is a QMP system_reset and `power` is the ACPI
+	// power-button event, so neither can be faked with `key` or `click`.
+	case protocol.CommandACPI:
+		what := req.What
+		if what != "reset" && what != "power" {
+			return Response{OK: false, Error: "`acpi` needs what=reset or what=power, got " +
+				"`" + what + "`. A power event that was not named is not sent: a guest that " +
+				"reset when the caller meant to power off is a guest whose disk is now half " +
+				"written"}
+		}
+		return d.withDriver("acpi "+what, func(drv *Driver) error {
+			m := drv.Machine()
+			if what == "reset" {
+				return m.ResetMachine()
+			}
+			return m.PressPowerButton()
+		})
+
+	case protocol.CommandFacts:
+		facts, err := d.withDriverFacts("facts")
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		return Response{OK: true, Facts: facts}
+
+	case protocol.CommandSnapshot:
+		if req.Path == "" {
+			return Response{OK: false, Error: "`snapshot` needs a path to write the state to"}
+		}
+		return d.withDriver("snapshot", func(drv *Driver) error { return drv.Snapshot(req.Path) })
+
 	case protocol.CommandDrag:
 		x1, y1, err := xyOf("drag", req)
 		if err != nil {
@@ -966,6 +1004,35 @@ func (d *Daemon) withDriver(what string, op func(*Driver) error) Response {
 	}
 	st := d.snapshot()
 	return Response{OK: true, State: &st}
+}
+
+// withDriverFacts is `withDriver` for a call that RETURNS something, and it exists for `facts`.
+//
+// The extra shape is not gold-plating: `withDriver` answers with a State, and a caller that asked
+// for the machine's facts would then have to parse a state document for them. This runs the same
+// machine access - same audit origin, same teardown wait - and hands the map back instead.
+func (d *Daemon) withDriverFacts(what string) (map[string]string, error) {
+	var facts map[string]string
+	runErr := d.withMachine(func(drv run.Driver) error {
+		concrete, ok := drv.(*Driver)
+		if !ok {
+			return fmt.Errorf("this driver cannot report facts")
+		}
+		if concrete.audit != nil {
+			concrete.audit.setOrigin(journal.OriginAPI)
+			defer concrete.audit.setOrigin(journal.OriginWalk)
+		}
+		f, err := concrete.Facts()
+		if err != nil {
+			return err
+		}
+		facts = f
+		return nil
+	})
+	if runErr != nil {
+		return nil, fmt.Errorf("%s: %v", what, runErr)
+	}
+	return facts, nil
 }
 
 // withMachine runs fn against the machine this daemon holds, and it is the ONLY way a caller reaches

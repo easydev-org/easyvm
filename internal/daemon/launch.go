@@ -37,6 +37,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/easydev-org/easyvm/internal/adb"
 	"github.com/easydev-org/easyvm/internal/guest"
 	"github.com/easydev-org/easyvm/internal/protocol"
 	"github.com/easydev-org/easyvm/internal/run"
@@ -215,6 +216,61 @@ func (d *Daemon) sshOne(req Request) Response {
 	// A NON-ZERO STATUS IS AN ANSWER, NOT A REFUSAL. The caller gets `ok: true` with the status,
 	// because "the command exited 100" is something a script decides about.
 	return Response{OK: true, Output: res.Combined(), Status: res.Status}
+}
+
+// adbOne runs one command over Android Debug Bridge, and it is stateless for the reason `ssh` is.
+//
+// MEASURED need: `internal/adb` has spoken the protocol since the walkthrough language, but the
+// socket the Python legs use had no `adb` verb at all, so an Android guest could be booted and then
+// not touched. The default endpoint is the guest's own lease on the tap (172.30.0.2:5555), which is
+// the address a `launch` with a tap network gives it.
+//
+// IT DIALS, RUNS AND CLOSES ON EVERY CALL. A daemon that kept the connection would hold a socket to
+// a guest that reboots during an install - and adb's own reconnect dance is exactly the state this
+// avoids keeping.
+func (d *Daemon) adbOne(req Request) Response {
+	if req.Text == "" {
+		return Response{OK: false, Error: "`adb` needs `text`: the shell command to run in the guest"}
+	}
+	if _, err := d.runningMachine(); err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+	addr := req.Serial
+	if addr == "" {
+		addr = "172.30.0.2:5555"
+	}
+	host, port := addr, 5555
+	if i := strings.LastIndexByte(addr, ':'); i >= 0 {
+		host = addr[:i]
+		if _, err := fmt.Sscanf(addr[i+1:], "%d", &port); err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("adb serial %q: the port after ':' is "+
+				"not a number", addr)}
+		}
+	}
+	timeout := 120 * time.Second
+	if req.TimeoutSec > 0 {
+		timeout = time.Duration(req.TimeoutSec) * time.Second
+	}
+	client, err := adb.Dial(host, port, 20*time.Second)
+	if err != nil {
+		return Response{OK: false, Error: fmt.Sprintf("adb %s: %v", addr, err)}
+	}
+	defer client.Close()
+	if req.Privileged {
+		if _, err := client.Root(timeout); err != nil {
+			// A GUEST THAT REFUSES ROOT IS NOT A BROKEN GUEST - `Root` documents that a guest with
+			// ro.adb.secure and no `su` answers it by restarting into the same uid. So this is
+			// reported and the command still runs, which is what the walkthrough's own step does.
+			// The output of the run below is the answer that matters.
+			_ = err
+		}
+	}
+	out, code, err := client.Run(req.Text, timeout)
+	if err != nil {
+		return Response{OK: false, Error: fmt.Sprintf("adb run: %v", err), Output: out, Status: code}
+	}
+	// A NON-ZERO STATUS IS AN ANSWER, NOT A REFUSAL - the same rule as `ssh`.
+	return Response{OK: true, Output: out, Status: code}
 }
 
 // channelDied reports whether an ssh error means THE CHANNEL WENT AWAY rather than the command

@@ -180,8 +180,8 @@ type Request struct {
 	// numbers the request was supposed to carry had never arrived.
 	//
 	// WITH `*int` the daemon can refuse `nil` BY NAME, and `0` still means the corner.
-	X    *int   `json:"x,omitempty"`
-	Y    *int   `json:"y,omitempty"`
+	X *int `json:"x,omitempty"`
+	Y *int `json:"y,omitempty"`
 	// X2 AND Y2 ARE THE DRAG'S DESTINATION - absent for click and double, required for drag.
 	X2   *int   `json:"x2,omitempty"`
 	Y2   *int   `json:"y2,omitempty"`
@@ -212,6 +212,17 @@ type Request struct {
 	// GapMS is the per-character pause for `type`. 0 means the caller said nothing and the
 	// measured default applies.
 	GapMS int `json:"gap_ms,omitempty"`
+
+	// What selects which ACPI event `acpi` sends: "reset" or "power". It is a word rather than a
+	// further command name because the two differ by one QMP call, and a request that names both
+	// the family and the member is easier to read in an audit than two near-identical verbs.
+	What string `json:"what,omitempty"`
+
+	// Serial is the adb endpoint, `host:port`. Empty means the guest's own tap address,
+	// 172.30.0.2:5555, which is what a `launch` with a tap network gives the first lease.
+	Serial string `json:"serial,omitempty"`
+	// Privileged asks adbd for its root path first (`Root`), for the guests that need it.
+	Privileged bool `json:"privileged,omitempty"`
 }
 
 type Response struct {
@@ -237,6 +248,13 @@ type Response struct {
 
 	// Recording is the mp4 a `stoprecording` closed.
 	Recording *Recording `json:"recording,omitempty"`
+
+	// Facts is what a `facts` call answers: the machine's own description, as words.
+	//
+	// A map rather than fields because these are the MACHINE's facts, not this protocol's: `os`,
+	// `disk`, `disk_name`, `video`. A caller that wants to know whether the disk it booted is the
+	// one it published reads them here instead of parsing a log line.
+	Facts map[string]string `json:"facts,omitempty"`
 }
 
 // Recording is one encoded video.
@@ -288,20 +306,29 @@ type Screen struct {
 const (
 	// CommandClick, CommandDouble, CommandKey, CommandType and CommandScreenshot are the interactive
 	// surface: what a person at the console does, reachable over the socket so a browser can do it.
-	CommandClick      = "click"
-	CommandDouble     = "double"
+	CommandClick  = "click"
+	CommandDouble = "double"
 	// CommandDrag presses at (X,Y), walks the pointer to (X2,Y2) and releases - what a person does
 	// to put a window somewhere. MEASURED need: manjaro's installer window was 799 px wide on one
 	// run and 1025 on the next, popos' card 640 then 851 then 916, and no photograph of a window
 	// survives its own size changing. Moving it first makes every later picture a picture of ONE
 	// geometry.
-	CommandDrag       = "drag"
+	CommandDrag = "drag"
 	// CommandMove moves the pointer and presses NOTHING - the only input that keeps a session
 	// awake without any risk of activating whatever is under it.
-	CommandMove = "move"
+	CommandMove       = "move"
 	CommandKey        = "key"
 	CommandType       = "type"
 	CommandScreenshot = "screenshot"
+
+	// CommandState answers the machine's current status (running, ssh_ready, recording, ...).
+	// CommandStop releases the machine and its slot - for a `launch` machine it is `destroy`, so a
+	// caller that failed mid-walkthrough has one verb to reclaim /dev/kvm.
+	//
+	// THEY WERE STRING LITERALS in the server's switch, which is why they were missing from this
+	// list while working: a reader of the protocol could not see that the daemon answered them.
+	CommandState = "state"
+	CommandStop  = "stop"
 
 	// CommandCreate starts a machine and returns; it does not run any steps.
 	CommandCreate = "create"
@@ -322,6 +349,31 @@ const (
 	CommandQGA            = "qga"
 	CommandStartRecording = "startrecording"
 	CommandStopRecording  = "stoprecording"
+
+	// THE MACHINE'S OWN CONTROLS, which the walkthrough language used to reach as `acpi: power`,
+	// `acpi: reset`, `snapshot:` and `facts:`. That language is gone; these make the same
+	// operations reachable over the socket the Python walkthroughs use.
+	//
+	//	acpi   what: "reset" | "power"          -> the QMP event, and nothing else
+	//	facts  -                                -> the machine's own description (os, disk, video)
+	//	snapshot path                           -> a named QMP snapshot of the running machine
+	//
+	// MEASURED need: macOS 26's first boot does not proceed until the firmware sees an ACPI reset,
+	// and a caller has no way to send one. `reset` is a QMP system_reset; `power` is the ACPI
+	// power-button event. Neither is a `key` or a `click`, so neither could be faked from above.
+	CommandACPI     = "acpi"
+	CommandFacts    = "facts"
+	CommandSnapshot = "snapshot"
+
+	// CommandADB runs ONE command over Android Debug Bridge.
+	//
+	//	adb   text, serial?, privileged?, timeout_sec?   -> output, status
+	//
+	// MEASURED need: the engine has spoken adb since `internal/adb` (`Dial`, `Run`, `Root`), but only
+	// from the walkthrough language - the Python walkthroughs could not reach an Android guest at
+	// all. It is stateless like `ssh`: every call dials, runs, and closes, because a daemon that
+	// kept an adb session would be a daemon holding a socket to a guest that may have rebooted.
+	CommandADB = "adb"
 )
 
 // SSHCredentials is WHO TO LOG IN AS, AND IT IS SENT ON EVERY CALL RATHER THAN REMEMBERED.
