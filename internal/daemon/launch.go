@@ -306,13 +306,30 @@ func (d *Daemon) qgaOne(req Request) Response {
 		}
 		return Response{OK: true, Output: out}
 	case "exec":
-		if len(fields) < 2 {
+		// = THE REST OF THE LINE IS ONE SHELL COMMAND, NOT A SPLIT ARGV ====================
+		//
+		// MEASURED in the sandbox pod: `qga exec sh -c "id -un; hostname"` was split by
+		// `strings.Fields` into `sh`, `-c`, `"id`, `-un;`... so the guest received a shell whose
+		// -c argument was `"id` - it answered
+		//
+		//     -un;: 1: Syntax error: Unterminated quoted string
+		//
+		// A walkthrough that wants to configure a disk needs compound commands (fetch a script, run
+		// it, check a file), and splitting on whitespace makes every one of them impossible.
+		//
+		// SO THE COMMAND IS RUN THE WAY A PERSON MEANS IT: `sh -c <the rest of the line>`. The guest's
+		// own shell does the parsing, quoting included, and the exit status is the shell's.
+		line := strings.TrimSpace(strings.TrimPrefix(req.Text, "exec"))
+		if line == "" {
 			return Response{OK: false, Error: "`qga exec` needs a command line"}
 		}
-		code, out, err := qgaExec(sock, fields[1:], 120*time.Second)
+		code, out, err := qgaExec(sock, []string{"sh", "-c", line}, 120*time.Second)
 		if err != nil {
 			return Response{OK: false, Error: fmt.Sprintf("qga exec: %v", err)}
 		}
+		// THE EXIT STATUS IS PART OF THE ANSWER, and a non-zero one is NOT an error here: the caller
+		// runs `sh -c` on purpose so it can test (`[ -f /x ] && ...`). An error is a failure to RUN
+		// the command; a status is what the command said.
 		return Response{OK: true, Output: out, Status: code}
 	}
 	return Response{OK: false, Error: fmt.Sprintf("`qga` does not know %q; it knows ping, info and "+
