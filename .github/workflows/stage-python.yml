@@ -90,6 +90,14 @@ on:
           wrong - see the same input in stage.yml.
         type: string
         default: "512"
+      seed_password:
+        description: >-
+          THE PASSWORD THE SEED WRITES INTO THE DISK, and therefore the one ssh and the desktop use
+          after seeding. IT IS NOT `password`: that one is what the WALKTHROUGH types into the
+          installer's GUI, and the two are different stages of one disk. A leg that says nothing
+          here keeps the pipeline's own `vmpass`.
+        type: string
+        default: "vmpass"
 
 jobs:
   stage:
@@ -290,7 +298,7 @@ jobs:
                 "${{ matrix.seed_locale || 'en_US.UTF-8' }}" \
                 "${{ inputs.user || 'vmuser' }}" \
                 "172.30.0.1" \
-                "${{ matrix.seed_password || inputs.password || 'vmpass' }}"
+                "${{ matrix.seed_password || inputs.seed_password || 'vmpass' }}"
             qemu-img info "$disk" | grep -E 'virtual size|disk size|file format'
 
       - name: run the walkthrough
@@ -328,7 +336,8 @@ jobs:
               --daemon http://daemon:8080 \
               --var out="${{ matrix.out }}" \
               --var user="${{ inputs.user }}" \
-              --var password="${{ inputs.password }}"
+              --var password="${{ inputs.password }}" \
+              --var seed_password="${{ matrix.seed_password || inputs.seed_password || 'vmpass' }}"
 
       - name: why qemu would not start, and what it said
         # QEMU'S OWN STDERR GOES TO THE DAEMON CONTAINER, WHICH IS A `services:` SIBLING - so nothing
