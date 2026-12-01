@@ -513,6 +513,8 @@ func (d *Daemon) handle(req Request) Response {
 		return d.launch(req)
 	case protocol.CommandSSH:
 		return d.sshOne(req)
+	case protocol.CommandQGA:
+		return d.qgaOne(req)
 	case protocol.CommandADB:
 		return d.adbOne(req)
 	case protocol.CommandStartRecording:

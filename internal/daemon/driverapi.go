@@ -79,6 +79,9 @@ type Machine interface {
 	// ResetMachine resets the machine through QMP - the same request the ACPI reset pin makes,
 	// without needing a guest-side handler.
 	ResetMachine() error
+	// GuestAgent runs one `qemu-guest-agent` command and returns its output. The commands are the
+	// protocol's own: ping, info, shutdown, exec, file-read, file-write, set-time, interfaces.
+	GuestAgent(command string, args map[string]any) (string, error)
 	// ReleaseDiff deletes the throwaway diff the machine ran on and proves the base it read
 	// through was not written to. It is idempotent.
 	ReleaseDiff() error
