@@ -37,6 +37,8 @@ package daemon
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -77,10 +79,35 @@ func shareURL(port int) string {
 // A GUEST THAT MUST RETURN SOMETHING HAS `ssh:` AND DOES NOT NEED THIS. Every walkthrough in this
 // repository already drives its guest over ssh, which is bidirectional and needs no share at all.
 func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
+	// = A WRITE TO THE SHARE IS HOW A SCRIPT REACHES A GUEST THAT CANNOT BE CONFIGURED OFFLINE ==
+	//
+	// The share used to be read-only, and its own comment said a file written back into it "would be
+	// one the next stage inherits". That was true and is now wanted: a walkthrough needs somewhere to
+	// PUT the script it is about to run in the guest, and `POST /shared/<name>` is that place.
+	//
+	// WHY A GUEST NEEDS THIS AT ALL. This container has no CAP_SYS_ADMIN, so it cannot mount a disk,
+	// so it cannot write files into anything but EXT4 (which `debugfs` can edit unmounted). BTRFS,
+	// ZFS and UFS are therefore unreachable from here. Every one of them CAN be reached from the
+	// GUEST, though - and the guest has no network until it boots, so the script must already be
+	// fetchable when it does:
+	//
+	//     POST /shared/seed.sh                 <- the walkthrough writes it
+	//     guest: curl -fsSL http://172.30.0.1:8080/shared/seed.sh | sh
+	//
+	// `shareURL` already builds `http://<bridge>:8080/shared/`, so the address the guest needs is
+	// the one the daemon already advertises.
+	//
+	// THE FILE IS OVERWRITTEN, NOT APPENDED. A rerun replaces the script instead of running a file
+	// half of which is the previous attempt - and a name that escapes the directory is refused by
+	// `ShareFile`'s own rule, reused here.
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		d.writeShareFile(w, r)
+		return
+	}
 	// ONLY A READ IS A SHARE. Anything else is refused BY NAME, because a 405 with no explanation is
 	// the kind of answer that sends someone looking for a client bug.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
+		w.Header().Set("Allow", "GET, HEAD, POST, PUT")
 		http.Error(w, "the share is read-only: fetch the file and run it, or use `ssh:` to return data",
 			http.StatusMethodNotAllowed)
 		return
@@ -118,6 +145,64 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 	// and the registration stays one line.
 	http.StripPrefix(strings.TrimSuffix(SharePath, "/"),
 		http.FileServer(http.Dir(dir))).ServeHTTP(w, r)
+}
+
+// writeShareFile puts the request body into the share under the request's name.
+//
+// EVERY REFUSAL NAMES ITS REASON, because this is the endpoint a walkthrough calls when it is
+// already deep into a run: "403" tells the reader nothing about which of the four rules it broke.
+func (d *Daemon) writeShareFile(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, strings.TrimSuffix(SharePath, "/"))
+	name = strings.TrimPrefix(name, "/")
+	if name == "" {
+		http.Error(w, "a write needs a file name: POST /shared/<name>", http.StatusBadRequest)
+		return
+	}
+	// THE DIRECTORY IS ASKED OF THE MACHINE, exactly as the read path does: a daemon with no machine
+	// has no share, and answering by creating one would leave a directory for the next run to inherit.
+	var dir string
+	if err := d.withMachine(func(dr run.Driver) error {
+		if sv, ok := dr.(interface{ ShareDir() string }); ok {
+			dir = sv.ShareDir()
+		}
+		return nil
+	}); err != nil || dir == "" {
+		http.Error(w, "no machine is running, so there is no share to write into",
+			http.StatusServiceUnavailable)
+		return
+	}
+
+	// THE SAME ESCAPE RULE AS THE READER: `filepath.Clean` first, then the prefix test.
+	full := filepath.Join(dir, filepath.Clean("/"+name))
+	if full != dir && !strings.HasPrefix(full, dir+string(os.PathSeparator)) {
+		http.Error(w, fmt.Sprintf("%q escapes the shared directory", name), http.StatusForbidden)
+		return
+	}
+
+	// A SIZE CAP, BECAUSE THIS IS A SCRIPT AND NOT AN UPLOAD. 1 MiB is fifty times the largest
+	// seeder and refuses a request that would fill the runner's disk by accident.
+	const maxShareFile = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxShareFile+1))
+	if err != nil {
+		http.Error(w, "reading the body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxShareFile {
+		http.Error(w, fmt.Sprintf("the body is larger than %d bytes; the share holds scripts",
+			maxShareFile), http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	// 0644 AND NOT EXECUTABLE: the guest FETCHES and pipes it into a shell (`curl ... | sh`), so the
+	// file never needs the execute bit, and a share that is not executable is one less thing that can
+	// be run by mistake on the host.
+	if err := os.WriteFile(full, body, 0o644); err != nil {
+		http.Error(w, "writing "+full+": "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	log.Printf("easyvm: share: wrote %s (%d bytes), fetchable at %s%s", name, len(body), shareURL(0), name)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"ok":true,"name":%q,"bytes":%d,"url":%q}`, name, len(body), shareURL(0)+name)
 }
 
 // ShareFile is the path of one file in the share, or an error that says why it is not there.

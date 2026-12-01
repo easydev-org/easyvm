@@ -368,7 +368,7 @@ func TestKillDoesNotWaitForAGuestNobodyAsked(t *testing.T) {
 // ports package, a base filesystem, a root-only mount option and a mount table that names the bind.
 //
 // HTTP needs none of that: every guest already has a client, and the daemon already has a listener.
-func TestTheShareIsServedOverHTTPAndRefusesWrites(t *testing.T) {
+func TestTheShareIsServedOverHTTPAndAcceptsAPostedScript(t *testing.T) {
 	body, err := os.ReadFile("sharehttp.go")
 	if err != nil {
 		t.Fatal(err)
@@ -379,8 +379,9 @@ func TestTheShareIsServedOverHTTPAndRefusesWrites(t *testing.T) {
 		{"SharePath = \"/shared/\"", "the prefix needs its trailing slash or /sharedfoo routes here"},
 		{"http.FileServer", "a hand-written handler gets ranges, If-Modified-Since and content types wrong"},
 		{"http.StripPrefix", "without it the file server looks for a directory named `shared`"},
-		{"http.MethodGet", "only GET is a share"},
-		{"http.StatusMethodNotAllowed", "a refused write must say so by name, not 404"},
+		{"http.MethodGet", "GET is how a guest FETCHES the script"},
+		{"http.MethodPost", "POST is how a walkthrough PUTS the script in the share"},
+		{"http.StatusMethodNotAllowed", "a refused method must say so by name, not 404"},
 		{"escapes the shared directory", "a caller building a path by hand is not protected by " +
 			"http.FileServer's URL check"},
 	} {
@@ -429,5 +430,32 @@ func TestTheLauncherFetchesOverHTTP(t *testing.T) {
 	if !strings.Contains(src, "fetch -qo -") {
 		t.Log("note: the FreeBSD proof path falls back to `fetch`; if that changed, verify the guest " +
 			"command in internal/run/actions.go still names something FreeBSD ships")
+	}
+}
+
+// = THE WRITE SIDE, BECAUSE A GUEST THAT CANNOT BE CONFIGURED OFFLINE IS CONFIGURED OVER HTTP ====
+//
+// The share used to be read-only. It had to gain a writer because this container cannot mount a
+// disk (no CAP_SYS_ADMIN), so BTRFS/ZFS/UFS cannot be written from here at all - and the guest can
+// only fetch once it has a network, which it gets by booting. `POST /shared/<name>` is how the
+// script is waiting when it does.
+func TestTheShareAcceptsAPostedScript(t *testing.T) {
+	body, err := os.ReadFile("sharehttp.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(body)
+	for _, want := range []struct{ text, why string } {
+		{"func (d *Daemon) writeShareFile", "the writer must exist"},
+		{"http.MethodPost || r.Method == http.MethodPut", "POST and PUT both write; a caller may use either"},
+		{"os.WriteFile(full, body, 0o644)", "0644: the guest pipes it into a shell, it never needs +x"},
+		{"maxShareFile", "a script is not an upload - an unbounded body fills the runner's disk"},
+		{"escapes the shared directory", "the writer must refuse traversal, as the reader does"},
+		{"no machine is running, so there is no share to write into",
+			"a daemon with no machine must not create a share the next run inherits"},
+	} {
+		if !strings.Contains(src, want.text) {
+			t.Fatalf("the share writer lost %q: %s", want.text, want.why)
+		}
 	}
 }
