@@ -341,9 +341,33 @@ func Up(sshPort int, forwards []int) error {
 		// internet by address is more useful than no network at all. But it is LOGGED, because the
 		// consequence - every egress rule that names a domain silently matching nothing - is exactly
 		// the kind of failure that otherwise shows up as "the rule did not work".
+		//
+		// AND THAT LOGGED LINE IS NOT ENOUGH, WHICH IS WHAT THE SANDBOX MEASURED. See the SUCCESS
+		// branch below.
 		logf("dns: %v (name rules will not match; a guest can still resolve through dnsmasq)", err)
 	} else {
 		dnsServer = server
+		// = A RESOLVER THE GUEST CANNOT USE IS WORSE THAN NO RESOLVER ===================
+		//
+		// MEASURED in the sandbox pod, on the real `linux-ubuntu` disk: the guest's `apt-get update`
+		// printed nothing for minutes and never finished. The cause was three facts that only make
+		// sense together:
+		//
+		//   1. `applyDNSRedirect` installs `-A EASYVM_DNS -p udp --dport 53 -j DNAT
+		//      --to-destination 172.30.0.1:53`, so EVERY query the guest makes is redirected to this
+		//      resolver - it cannot fall back to another one;
+		//   2. nothing was listening on 172.30.0.1:53 (`ss -lnu | grep :53` printed nothing), so every
+		//      query was silently dropped;
+		//   3. and `UPSTREAMS` were `172.18.0.10`, which DOES answer (tested with a hand-built UDP
+		//      query: 342 bytes back).
+		//
+		// So the redirect pointed at a closed port. Whether StartDNS failed here or a later
+		// `Up`/`Down` cycle stopped it, the state the guest sees is "DNS is a black hole".
+		//
+		// THIS LINE MAKES THE NEXT RUN SAY WHICH, because the previous one said nothing at all: the
+		// failure branch is `logf`, the success branch was silent, and the log therefore could not
+		// distinguish "started fine" from "the call was never reached".
+		logf("dns: listening on %s:53 with %d upstream(s)", BridgeIP, len(ResolverUpstreams()))
 	}
 	if err := applyNAT(); err != nil {
 		return err
