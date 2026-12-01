@@ -158,18 +158,39 @@ func (d *Daemon) writeShareFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "a write needs a file name: POST /shared/<name>", http.StatusBadRequest)
 		return
 	}
-	// THE DIRECTORY IS ASKED OF THE MACHINE, exactly as the read path does: a daemon with no machine
-	// has no share, and answering by creating one would leave a directory for the next run to inherit.
+	// = A WRITE MUST NOT REQUIRE A MACHINE, BECAUSE THE SHARE IS A HOST DIRECTORY ==========
+	//
+	// MEASURED (run 46646791397): `POST /shared/seed.sh` answered
+	//
+	//     503 no machine is running, so there is no share to write into
+	//
+	// and the leg died in zero seconds - on a request that is made BEFORE the boot, because the
+	// guest has to have something to fetch the moment it gets a network. So the one caller this
+	// endpoint was written for could never reach it.
+	//
+	// THE 503 WAS COPIED FROM THE READ PATH AND IS WRONG HERE. `ShareDir()` lives on the Driver, but
+	// its value is `defaultShareDir()` - `$HOME/shared`, a directory on the HOST that exists before
+	// and after any machine. Asking the machine for it was asking the wrong object: the directory a
+	// write should land in is the one the NEXT machine will serve, and that is the default.
+	//
+	// SO: if a machine is running, ask it (it may have been given a directory of its own). If none
+	// is, create the default - which is exactly the directory the next `launch` will serve from.
 	var dir string
-	if err := d.withMachine(func(dr run.Driver) error {
+	machineErr := d.withMachine(func(dr run.Driver) error {
 		if sv, ok := dr.(interface{ ShareDir() string }); ok {
 			dir = sv.ShareDir()
 		}
 		return nil
-	}); err != nil || dir == "" {
-		http.Error(w, "no machine is running, so there is no share to write into",
-			http.StatusServiceUnavailable)
-		return
+	})
+	if dir == "" {
+		dir = defaultShareDir()
+		if err := prepareShareDir(dir); err != nil {
+			http.Error(w, fmt.Sprintf("the shared directory %s cannot be prepared: %v", dir, err),
+				http.StatusInternalServerError)
+			return
+		}
+		log.Printf("easyvm: share: no machine yet (%v); wrote into the default %s",
+			machineErr, dir)
 	}
 
 	// THE SAME ESCAPE RULE AS THE READER: `filepath.Clean` first, then the prefix test.

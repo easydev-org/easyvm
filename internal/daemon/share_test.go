@@ -1,7 +1,10 @@
 package daemon
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -445,17 +448,63 @@ func TestTheShareAcceptsAPostedScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(body)
-	for _, want := range []struct{ text, why string } {
+	for _, want := range []struct{ text, why string }{
 		{"func (d *Daemon) writeShareFile", "the writer must exist"},
 		{"http.MethodPost || r.Method == http.MethodPut", "POST and PUT both write; a caller may use either"},
 		{"os.WriteFile(full, body, 0o644)", "0644: the guest pipes it into a shell, it never needs +x"},
 		{"maxShareFile", "a script is not an upload - an unbounded body fills the runner's disk"},
 		{"escapes the shared directory", "the writer must refuse traversal, as the reader does"},
-		{"no machine is running, so there is no share to write into",
-			"a daemon with no machine must not create a share the next run inherits"},
+		{"dir = defaultShareDir()",
+			"a WRITE must not require a machine: the share is a host directory and the caller " +
+				"writes to it BEFORE the boot, so that the guest has something to fetch"},
 	} {
 		if !strings.Contains(src, want.text) {
 			t.Fatalf("the share writer lost %q: %s", want.text, want.why)
 		}
+	}
+}
+
+// = A WRITE WITH NO MACHINE IS THE ONE CASE THE CALLER ACTUALLY NEEDS ==========================
+//
+// MEASURED (run 46646791397): the leg POSTed its seeder BEFORE the boot - because the guest has to
+// have something to fetch the moment it gets a network - and the daemon answered
+//
+//	503 no machine is running, so there is no share to write into
+//
+// in zero seconds. The share is a HOST directory (`$HOME/shared`); it exists before any machine does,
+// and it is the directory the NEXT machine will serve. A test that only reads the source cannot see
+// that, so this one makes the request.
+func TestTheShareAcceptsAWriteBeforeAnyMachineExists(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	d := &Daemon{}
+	req := httptest.NewRequest(http.MethodPost, "/shared/seed.sh",
+		strings.NewReader("#!/bin/sh\necho hi\n"))
+	rec := httptest.NewRecorder()
+	d.handleShare(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a write with no machine was refused with %d: %s - the share is a host "+
+			"directory and the caller writes to it BEFORE the boot", rec.Code, rec.Body.String())
+	}
+	body, err := os.ReadFile(filepath.Join(home, "shared", "seed.sh"))
+	if err != nil {
+		t.Fatalf("the posted file is not in the share: %v", err)
+	}
+	if string(body) != "#!/bin/sh\necho hi\n" {
+		t.Fatalf("the share holds different bytes than were posted: %q", body)
+	}
+}
+
+// AND A NAME THAT ESCAPES IS STILL REFUSED - the fallback above must not have widened the rule.
+func TestAWriteStillRefusesAnEscapingName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	d := &Daemon{}
+	req := httptest.NewRequest(http.MethodPost, "/shared/../../etc/passwd", strings.NewReader("x"))
+	rec := httptest.NewRecorder()
+	d.handleShare(rec, req)
+	if rec.Code == http.StatusOK {
+		t.Fatal("a path that escapes the share was accepted")
 	}
 }
