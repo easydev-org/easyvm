@@ -58,78 +58,41 @@ ARG DEBIAN_SNAPSHOT="20260819T142328Z"
 #                     any guest exists.
 #   procps            `sysctl`: net.ipv4.ip_forward=1, and IPv6 disabled per interface.
 #
-# THE SHARE
-#   samba             `smbd`, AND IT IS NOT IN `samba-common-bin`. That package carries the shared
-#                     libraries, `smbclient`, `smbpasswd` and the init scripts; the DAEMON itself is
-#                     in `samba`. Measured: a container built with only `samba-common-bin` answered
+# THE SHARE IS HTTP, NOT SMB, AND THIS IMAGE THEREFORE CARRIES NO samba.
 #
-#                         serve the host share: smbd is not installed: exec: "smbd":
-#                         executable file not found in $PATH
+# A guest fetches from `/shared/<name>` on this daemon's own port - `curl`, `Invoke-WebRequest`, a
+# browser, anything a platform already ships. SMB needed a different client per family (cifs-utils,
+# mount_smbfs, `net use`) and FreeBSD's could not reach an SMB3 server at all; see the note at the top
+# of `internal/daemon/sharehttp.go`. `samba`, `samba-common-bin`, `winbind` and its 30 MB are gone.
 #
-#                     - a sentence that names the binary and not the package, which is why the
-#                     comment here said the wrong one for as long as the code did not run.
+# THE SAME MEASUREMENT REMOVED THE REST. Every package below was checked for a real caller in this
+# repository before it went:
 #
-#                     THE FULL PACKAGE IS TAKEN AND NOTHING ELSE IS STARTED FROM IT: winbind and the
-#                     AD tooling are for a domain member and this is a standalone share, so they are
-#                     installed and never run. Splitting the package would mean a metapackage of one
-#                     binary, and the cost of the working one is 30 MB in an image that already
-#                     carries qemu.
+#   e2fsprogs       `debugfs`/`mke2fs` were for seeding a disk OFFLINE (editing an unmounted ext4).
+#                   The disk is now configured from the guest's own desktop, which works for every
+#                   filesystem and needs none of it. Present in the CLIENT image, where the old
+#                   offline seeder still lives.
+#   xorriso, genisoimage, mtools, p7zip-full, wimtools
+#                   ISO/FAT/WIM surgery for the Windows and macOS answer files, which were `.walk`
+#                   steps. The language is gone and so are they.
+#   aria2, zstd     a segmented download and `unzstd` for vendor images - both are the CLIENT's job
+#                   (`easyvm/oci.py` unpacks a `+zstd` layer), not the daemon's.
 #
-#                     The server is host-side on purpose - `-netdev user,smb=` makes qemu fork its
-#                     own smbd, which is a second server with a second config, and telling the two
-#                     apart cost several runs.
+# WHAT REMAINS IS WHAT THE DAEMON ITSELF EXECS: qemu, qemu-img, ip, iptables, sysctl, dnsmasq,
+# ffmpeg, tcpdump, and the noVNC page it serves.
 #
-# THE VERDICT
 #   ffmpeg            frames to a video. A recording is the one artefact that shows an installer
 #                     doing something no log line mentions.
-#   (NO OCR)          tesseract USED TO BE HERE, for the walkthrough language's `expect:` and
-#                     `until:`. That language is deleted: a page is judged by comparing the frame with
-#                     a reference PICTURE in Python, which is a subtraction rather than a reading,
-#                     and nothing in this image runs tesseract any more.
+#   tcpdump           the SSH diagnosis: when host->guest is a timeout but ICMP reaches the guest, the
+#                     only remaining question is whether the SYN arrived on the tap and the guest never
+#                     answered, or never arrived at all.
+#   novnc             the page a person watches the machine through; `internal/daemon/console.go`
+#                     serves /usr/share/novnc verbatim.
 #
-# THE DISK TOOLS
-#   e2fsprogs         debugfs: read a file out of a finished ext4 disk without mounting it.
-#   xorriso, genisoimage  rebuild an ISO with an answer file at its root.
-#   mtools            mformat/mcopy/mdir/mmd: build a FAT image without loop-mounting, which a
-#                     container has no privileges to do.
-#   p7zip-full        `7z`, for the macOS OpenCore template: an ISO9660 image with a Joliet tree,
-#                     and the names live in the Joliet layer.
-#   aria2             segmented downloader. An 847 MiB transfer from Apple's CDN gets reset around
-#                     20 MiB on one connection.
-#   zstd              `unzstd`, for a vendor image published as `.img.zst`. NOT for qcow2: that is
-#                     compression_type=zstd through qemu-img, which needs no binary.
-#   wimtools          wimlib-imagex: read a Windows ISO's install.wim metadata without Windows.
-#
-# DELIBERATELY ABSENT
-#   python3, python3-pip, qemu.qmp   the implementation is Go; it speaks QMP directly
-#   nginx, websocketd               internal/daemon serves the noVNC page and bridges its WebSocket
-#   tini                            the daemon is not PID 1 and does not need an init shim
-#   net-tools, iputils-ping, ipcalc, ethtool, netcat-openbsd
-#                                   none of these is called anywhere in the Go code, and each was
-#                                   named by qemux's image for its own purposes
-# CURL IS HERE BECAUSE `prepare` FETCHES ORAS WITH IT, AND THIS IMAGE HAD NO CURL AT ALL. Measured:
-#
-#	/__w/_temp/....sh: 53: curl: not found
-#	Process completed with exit code 127
-#
-# It is 250 KiB and it is the one tool every fetch in the workflows assumes. aria2 was the
-# alternative - it is already here for the macOS recovery image - but its flags differ between
-# versions enough that writing one blind is how a download silently produces nothing.
-#
-# THE NOTE IS OUT HERE AND NOT INSIDE THE `RUN` FOR A REASON THAT COST A DEBUGGING ROUND: inside a
-# backslash-continued command a `#` line is not a shell comment, it is part of the argument list.
-# Verified:
-#
-#	apt-get install \
-#	    # a comment \
-#	    curl \
-#	    iproute2
-#	+ curl iproute2            <- apt never ran; the comment ate the continuation
-#
-# tcpdump IS THE ONE TOOL THE SSH DIAGNOSIS WAS MISSING. When host->guest is a timeout but ICMP
-# reaches the guest, the only question left is whether the SYN ever arrives on the tap (the host
-# dropped it) or arrives and the guest never answers (guest TCP). Nothing in this image could show
-# that, so the two cases were indistinguishable and several engine "fixes" were guesses. 8 MB.
+#   (NO OCR)          tesseract USED TO BE HERE, for `expect:`/`until:` in the deleted language. A
+#                     page is judged by comparing the frame with a reference PICTURE in Python, which
+#                     is a subtraction rather than a reading.
+
 RUN set -eux; \
     # non-free is where some qemu firmware blobs live; the snapshot below is official Debian.
     echo "deb https://deb.debian.org/debian trixie non-free" > /etc/apt/sources.list.d/non-free.list; \
@@ -142,17 +105,7 @@ RUN set -eux; \
         tcpdump \
         dnsmasq \
         procps \
-        samba \
-        samba-common-bin \
         ffmpeg \
-        e2fsprogs \
-        xorriso \
-        genisoimage \
-        mtools \
-        p7zip-full \
-        aria2 \
-        zstd \
-        wimtools \
         # novnc IS WHAT MAKES THE MACHINE VISIBLE IN A BROWSER, and its absence is silent.
         #
         # `internal/daemon/console.go` serves /usr/share/novnc verbatim and bridges its WebSocket to
@@ -168,6 +121,7 @@ RUN set -eux; \
         # the launcher now prints the URL only when the daemon says a page exists.
         novnc \
     ; \
+
     # THE PINNED qemu, FROM A DATED SNAPSHOT RATHER THAN FROM trixie.
     echo "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/ sid main" \
         > /etc/apt/sources.list.d/qemu-snapshot.list; \
@@ -219,11 +173,10 @@ RUN set -eux; \
         qemu-system-x86_64 -cpu help 2>&1 | grep -i skylake || true; exit 1; }; \
     ls -l /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd; \
     swtpm --version; \
-    test -x /usr/sbin/smbd && /usr/sbin/smbd --version | head -1; \
     dnsmasq --version | head -1; \
     ip -V; \
     iptables --version; \
-    command -v sysctl ffmpeg debugfs xorriso genisoimage mformat mcopy mdir mmd 7z aria2c unzstd wimlib-imagex; \
+    command -v sysctl ffmpeg tcpdump dnsmasq ip iptables; \
     /usr/local/bin/easyvm versions
 
 # THE CONTAINER MUST BE STARTED WITH THE TUN DEVICE AND NET_ADMIN, AND THE PROGRAM REFUSES AT

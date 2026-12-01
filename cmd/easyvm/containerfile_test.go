@@ -33,27 +33,16 @@ func TestAssertedToolsAreInstalled(t *testing.T) {
 		"qemu-img":        "qemu-utils",
 		"ovmf":            "ovmf",
 		"swtpm":           "swtpm",
-		// `smbd` IS IN `samba`, NOT `samba-common-bin`. This map said the latter and the test passed
-		// while a built image could not run `smbd` at all:
-		//
-		//	serve the host share: smbd is not installed: exec: "smbd": executable file not found
-		//
-		// THE TEST COMPARED TWO LISTS THAT WERE BOTH WRONG IN THE SAME WAY, which is what a map from
-		// tool to package is when nobody has built the image and run the tool.
-		"smbd":          "samba",
-		"dnsmasq":       "dnsmasq",
-		"ip":            "iproute2",
-		"iptables":      "iptables",
-		"sysctl":        "procps",
-		"ffmpeg":        "ffmpeg",
-		"debugfs":       "e2fsprogs",
-		"xorriso":       "xorriso",
-		"genisoimage":   "genisoimage",
-		"mformat":       "mtools",
-		"7z":            "p7zip-full",
-		"aria2c":        "aria2",
-		"unzstd":        "zstd",
-		"wimlib-imagex": "wimtools",
+		// SMBD, debugfs, xorriso, mtools, 7z, aria2c, unzstd AND wimlib-imagex WERE IN THIS MAP, and
+		// every one is gone from the image with a measured reason - the HTTP share replaced SMB, the
+		// desktop seeder replaced offline ext4 editing, and the ISO/FAT/WIM surgery belonged to the
+		// `.walk` vocabulary. A tool nobody runs does not need a package assertion.
+		"dnsmasq":  "dnsmasq",
+		"ip":       "iproute2",
+		"iptables": "iptables",
+		"sysctl":   "procps",
+		"ffmpeg":   "ffmpeg",
+		"tcpdump":  "tcpdump",
 	}
 
 	for tool, pkg := range from {
@@ -199,24 +188,19 @@ func TestTheDaemonPackagesAreTheOnesThatCarryTheDaemons(t *testing.T) {
 
 	// THE PAIRS THAT ARE EASY TO GET WRONG, because the tool's name and the package's do not match
 	// and a near-miss package exists.
+	//
+	// THE SMB, 7z AND mtools ENTRIES ARE GONE WITH THEIR PACKAGES: the share is HTTP now, and the
+	// ISO/FAT/WIM tools served the deleted `.walk` vocabulary. What is left is the qemu split that
+	// still bites (`qemu-img` is in `qemu-utils`, not `qemu-system-x86`) and the one procps binary.
 	pairs := map[string]string{
-		"smbd":      "samba",         // NOT samba-common-bin: that has the libraries and smbclient
-		"qemu-img":  "qemu-utils",    // not qemu-system-x86
-		"sysctl":    "procps",        //
-		"7z":        "p7zip-full",    //
-		"mformat":   "mtools",        // not dosfstools
+		"qemu-img": "qemu-utils", // not qemu-system-x86
+		"sysctl":   "procps",     //
 	}
 	for tool, pkg := range pairs {
 		if !installed[pkg] {
 			t.Errorf("%s comes from %s, which is not in the apt list. Installed: %v", tool, pkg,
 				sortedKeys(installed))
 		}
-	}
-	// AND `samba-common-bin` ALONE IS NOT ENOUGH - it is the exact wrong answer this test exists for.
-	if installed["samba-common-bin"] && !installed["samba"] {
-		t.Fatal("`samba-common-bin` is installed without `samba`, so `smbd` is missing while " +
-			"`smbclient` and the libraries are present - a container that looks configured and " +
-			"cannot serve a share")
 	}
 }
 

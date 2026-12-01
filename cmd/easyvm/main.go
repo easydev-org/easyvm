@@ -38,36 +38,21 @@ import (
 	"github.com/easydev-org/easyvm/internal/machine"
 )
 
-const usage = `easyvm - drive a walkthrough YAML file against a machine
-
-The machine has ONE owner: a daemon. This command is a client and sends it requests.
-` + "`check`, `list` and `versions` are questions about a file, not about a machine, and need no daemon." + `
-
-TWO MODES, AND THEY DIFFER IN WHEN THE MACHINE STOPS:
-
-  easyvm run     FILE [flags]                    A BAKE: run every step, then stop the machine.
-  easyvm create  FILE [flags]                    A SANDBOX: boot and STAY UP until destroy.
-
-  easyvm serve   --work DIR                       start the owner
-  easyvm status  [--work DIR]                    where is it now, and is the guest up
-  easyvm stop    [--work DIR]                    stop the run and the machine
-  easyvm destroy [--work DIR]                    stop a sandbox's machine (its only ending)
-  easyvm health  [--work DIR]                    exit 0 only if QMP and the guest both answer
-  easyvm report  [--work DIR] [--out DIR]        write the run's journal as a self-contained page
-
-  easyvm check   FILE                            validate without any machine at all
-  easyvm list    FILE                            one line per step
-  easyvm versions                                what this build expects of qemu
-
-run flags:
-  --work DIR        the daemon's directory (its socket is here)
-  --boot-disk PATH  the disk a boot: step starts from
-  --out PATH        where a compress: step writes
-  --password PW     the guest account's password
-  --name=value       set one of the file's own variables (e.g. --shutdown=kill)
-
-every guest starts with -cpu ` + machine.CPUModel + `; -cpu host is refused.
-`
+const usage = "easyvm - the owner of a machine, and a client for it\n" +
+	"\n" +
+	"THE WALKTHROUGH LANGUAGE IS GONE. A walkthrough is a Python script in another container: it\n" +
+	"sends this daemon a qemu argv, clicks, keys, an `ssh` command and its credentials, and every\n" +
+	"decision (what to wait for, whether a screen matches, how the disk is compressed) lives in that\n" +
+	"script. What is left here is the machine's owner and the questions a person asks it.\n" +
+	"\n" +
+	"  easyvm serve   --work DIR                      start the owner\n" +
+	"  easyvm status  [--work DIR]                    where is it now, and is the guest up\n" +
+	"  easyvm stop    [--work DIR]                    stop the machine and release /dev/kvm\n" +
+	"  easyvm health  [--work DIR]                    exit 0 only if QMP and the guest both answer\n" +
+	"  easyvm report  [--work DIR] [--out DIR]        write the run's journal as a self-contained page\n" +
+	"  easyvm versions                                what this build expects of qemu\n" +
+	"\n" +
+	"some guests start with -cpu " + machine.CPUModel + "; -cpu host is refused.\n"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -113,7 +98,7 @@ func cmdVersions() int {
 	// share's server, and the network's four.
 	for _, tool := range []string{
 		"qemu-system-x86_64", "qemu-img",
-		"smbd", "dnsmasq", "ip", "iptables", "sysctl",
+		"dnsmasq", "ip", "iptables", "sysctl", "tcpdump",
 		"ffmpeg",
 	} {
 		if p, err := exec.LookPath(tool); err == nil {

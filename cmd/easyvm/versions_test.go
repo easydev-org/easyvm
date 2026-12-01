@@ -34,7 +34,9 @@ func TestVersionsNamesOnlyWhatIsUsed(t *testing.T) {
 		}
 	}
 	// AND THE MACHINE'S OWN TWO, which the whole program is about.
-	for _, want := range []string{`"qemu-system-x86_64"`, `"qemu-img"`, `"smbd"`} {
+	// `smbd` WAS HERE AND IS GONE WITH samba: the share is HTTP served by this daemon, so there is no
+	// host SMB server to report a version of.
+	for _, want := range []string{`"qemu-system-x86_64"`, `"qemu-img"`} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("`versions` does not report %s", want)
 		}
