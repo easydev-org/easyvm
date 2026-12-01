@@ -346,7 +346,6 @@ const (
 	//	stoprecording    -                                -> recording{path, frames, seconds}
 	CommandLaunch         = "launch"
 	CommandSSH            = "ssh"
-	CommandQGA            = "qga"
 	CommandStartRecording = "startrecording"
 	CommandStopRecording  = "stoprecording"
 

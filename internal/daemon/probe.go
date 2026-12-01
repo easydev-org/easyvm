@@ -19,7 +19,6 @@ package daemon
 import (
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,13 +144,10 @@ func (d *Daemon) probeOnce() {
 		}
 	}
 
-	qgaUp := false
-	if sock := filepath.Join(d.work, "qga.sock"); fileExistsDaemon(sock) {
-		if qgaPing(sock) == nil {
-			qgaUp = true
-		}
-	}
-	d.lastProbe.set(&sshUp, &qgaUp)
+	// QGA IS GONE, WITH THE GUEST-AGENT PATH IT LIVED FOR: the stage drives a console now, and a
+	// daemon that probed a socket nothing is required to create would report a fact about a channel
+	// the product does not use.
+	d.lastProbe.set(&sshUp, nil)
 }
 
 // logHostSSHDiagnosis prints what the HOST sees when the ssh probe cannot reach the guest.

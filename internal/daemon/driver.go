@@ -1302,20 +1302,6 @@ func (d *Driver) shutdownOverSSH() error {
 	return nil
 }
 
-// shutdownOverAgent asks the guest's own qemu-guest-agent to power off.
-func (d *Driver) shutdownOverAgent() error {
-	sock := filepath.Join(d.work, "qga.sock")
-	if _, err := os.Stat(sock); err != nil {
-		return fmt.Errorf("`shutdown: guest_agent` needs the agent's socket at %s: %v. The guest "+
-			"must have qemu-guest-agent installed AND running - `prove the guest agent is running` "+
-			"is the step that checks it", sock, err)
-	}
-	d.logf("  asking the guest agent to shut down")
-	if err := qgaShutdown(sock, "powerdown"); err != nil {
-		return fmt.Errorf("guest agent shutdown: %w", err)
-	}
-	return nil
-}
 
 // shutdownOverACPI presses the power button through QMP.
 func (d *Driver) shutdownOverACPI() error {
@@ -1451,52 +1437,6 @@ func (m machineControl) PressPowerButton() error {
 	return m.d.shutdownOverACPI()
 }
 
-// GuestAgent runs one qemu-guest-agent command.
-//
-// THE NAMES ARE THE PROTOCOL'S OWN, so a reader of the walkthrough and a reader of the QGA schema see
-// the same words. This switch is the whole list, so an unknown name is refused here rather than
-// reaching the agent and coming back in its vocabulary.
-func (m machineControl) GuestAgent(command string, args map[string]any) (string, error) {
-	sock := filepath.Join(m.d.work, "qga.sock")
-	if _, err := os.Stat(sock); err != nil {
-		return "", fmt.Errorf("no guest agent socket at %s: %v. The guest must have "+
-			"qemu-guest-agent installed AND running", sock, err)
-	}
-	switch command {
-	case "ping":
-		return "", qgaPing(sock)
-	case "info":
-		return qgaInfo(sock)
-	case "shutdown":
-		mode, _ := args["mode"].(string)
-		return "", qgaShutdown(sock, mode)
-	case "exec":
-		code, out, err := qgaExec(sock, stringsOf(args["argv"]),
-			time.Duration(floatOf(args["timeout"], 300)*float64(time.Second)))
-		if err != nil {
-			return out, err
-		}
-		if code != 0 {
-			return out, fmt.Errorf("the command exited %d: %s", code, out)
-		}
-		return out, nil
-	case "file-write":
-		path, _ := args["path"].(string)
-		body, _ := args["body"].(string)
-		return "", qgaWriteFile(sock, path, []byte(body))
-	case "file-read":
-		path, _ := args["path"].(string)
-		data, err := qgaReadFile(sock, path)
-		return string(data), err
-	case "set-time":
-		return "", qgaSetTime(sock, time.Now())
-	case "interfaces":
-		out, err := qgaNetworkInterfaces(sock)
-		return strings.Join(out, "\n"), err
-	}
-	return "", fmt.Errorf("`qga: %s` is not a command this build runs; the ones it runs are ping, "+
-		"info, shutdown, exec, file-read, file-write, set-time and interfaces", command)
-}
 
 func stringsOf(v any) []string {
 	list, _ := v.([]any)
