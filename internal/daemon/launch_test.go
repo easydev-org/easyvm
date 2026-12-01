@@ -1,6 +1,10 @@
 package daemon
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -150,5 +154,78 @@ func TestHasSerialDistinguishesTheConsoleFromTheAgentPort(t *testing.T) {
 		if got := hasSerial(c.args); got != c.want {
 			t.Errorf("%s: hasSerial(%v) = %v, want %v", c.name, c.args, got, c.want)
 		}
+	}
+}
+
+// = THE ENCODER MUST SURVIVE THE SAMPLER'S NUMBERING, WHICH HAS HOLES =========================
+//
+// MEASURED (issue #15): staging every frame as its own ffmpeg process took 22.61 s for 200 frames and
+// one process took 0.85 s - a 26.6x difference, and at 1 fps a long leg is ~10,000 frames. So the
+// per-frame loop is gone and one ffmpeg reads a numbered sequence.
+//
+// THE NUMBERING IS THE PART THAT CAN GO WRONG SILENTLY. The sampler names frames by the CAPTURE
+// sequence (`frame-17.png`, `frame-18.png`, `frame-40.png`) - the seq is global, so a capture that
+// failed leaves a HOLE. `image2` STOPS AT THE FIRST GAP and encodes a one-frame video with no error,
+// which is why this test uses names with holes: it is the case a naive `-start_number` fix fails.
+func TestTheEncoderHandlesASparseFrameSequence(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no ffmpeg in this container")
+	}
+	dir := t.TempDir()
+
+	// FOUR FRAMES, TWO SIZES, AND A HOLE IN THE NUMBERING - exactly what the sampler produces when a
+	// capture misses and the guest changes mode.
+	sizes := [][2]int{{1280, 800}, {1920, 1080}, {1920, 1080}, {1920, 1080}}
+	var frames []string
+	for i, wh := range sizes {
+		seq := []int{17, 18, 40, 41}[i]
+		p := filepath.Join(dir, fmt.Sprintf("frame-%d.png", seq))
+		makeTestPNG(t, p, wh[0], wh[1])
+		frames = append(frames, p)
+	}
+
+	r := &recording{path: filepath.Join(dir, "run.mp4"), width: 1920, height: 1080}
+	r.encode(frames)
+	if r.err != nil {
+		t.Fatalf("encode failed on a sparse sequence: %v", r.err)
+	}
+
+	info, err := os.Stat(r.path)
+	if err != nil {
+		t.Fatalf("no video was written: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("the video is empty")
+	}
+	// AND THE FRAME COUNT IS THE INPUT'S, NOT ONE: a one-frame video is what the stop-at-the-gap bug
+	// produces, and it would otherwise pass every check above.
+	out, err := exec.Command("ffmpeg", "-hide_banner", "-i", r.path,
+		"-map", "0:v:0", "-c", "copy", "-f", "null", "-").CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffmpeg could not read the video back: %v (%s)", err, string(out))
+	}
+	if !strings.Contains(string(out), "frame=") {
+		t.Fatalf("ffmpeg did not report frames while reading it back: %s", string(out))
+	}
+	probe, err := exec.Command("ffprobe", "-v", "error", "-count_frames",
+		"-select_streams", "v:0", "-show_entries", "stream=nb_read_frames",
+		"-of", "default=nw=1:nk=1", r.path).CombinedOutput()
+	if err != nil {
+		t.Skipf("no ffprobe to count frames with: %v", err)
+	}
+	if got := strings.TrimSpace(string(probe)); got != "4" {
+		t.Fatalf("the video has %s frame(s), want 4 - a one-frame video is the stop-at-the-gap bug", got)
+	}
+}
+
+// makeTestPNG writes a solid-colour PNG of the given size, using ffmpeg (already a dependency of the
+// daemon) rather than pulling an image library into a daemon test.
+func makeTestPNG(t *testing.T, path string, w, h int) {
+	t.Helper()
+	out, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", fmt.Sprintf("color=c=gray:s=%dx%d:d=1", w, h),
+		"-frames:v", "1", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("could not write a test frame: %v (%s)", err, string(out))
 	}
 }

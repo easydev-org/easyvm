@@ -472,48 +472,86 @@ func (r *recording) run(drv *Driver, fps int) {
 	}
 }
 
-// encode writes the mp4, staging every frame as one uniform size first.
+// encode writes the mp4 with ONE ffmpeg process, normalising every frame inside the filter graph.
 //
-// THE STAGING IS THE SAME MEASUREMENT THE OLD ENGINE MADE: image2 takes its stream size from the
-// first file it reads, so a 640x480 boot menu followed by 1920x1080 desktops produces a 640x480
-// video unless every frame is normalised before the encoder sees it.
+// = 27x FASTER, MEASURED, AND THE REASON WAS FORK/EXEC, NOT SCALING ======================
+//
+// This used to run ONE ffmpeg PER FRAME to stage each one as a uniform-size JPEG, then a second ffmpeg
+// to encode the sequence. Issue #15 measured what that costs: 200 frames at 1920x1080 took 22.61 s
+// with one fork per frame and 0.85 s with a single process - a 26.6x difference, and half of the slow
+// path's time was `sys`, which is the fork/exec and the per-process load of a 1920x1080 PNG. At the
+// sampler's 1 fps a long leg is ~10,000 frames, so the staging step alone was ~19 minutes against ~42
+// seconds.
+//
+// IT WAS NOT ONLY WALL TIME. `stoprecording` is what a leg's `always()` upload step waits on, so a
+// cancelled or failed run sat `in_progress` for ten to thirty minutes encoding a video of frames
+// nobody would watch - indistinguishable, from outside, from "the cancel did not take effect".
+//
+// = WHY THE FRAMES ARE LINKED RATHER THAN READ IN PLACE ==================================
+//
+// `image2` reads a NUMBERED SEQUENCE (`frame-%04d.png`), and the sampler's names are the capture
+// sequence - `frame-17.png`, `frame-18.png`, `frame-40.png` - because a capture that failed is
+// skipped and the seq is global. So the numbers have a HOLE wherever a capture was missed, and
+// `-start_number` cannot describe a sequence with holes: ffmpeg would stop at the first gap and
+// encode a one-frame video with no error.
+//
+// The fix is a directory of SYMLINKS numbered 0..n-1, one per frame in capture order. That is n
+// symlinks (microseconds each) rather than n decodes and n re-encodes, and it preserves the ORDER,
+// which is the one thing a recording has to keep.
+//
+// = AND THE NORMALISATION STILL HAPPENS, INSIDE THE GRAPH ================================
+//
+// THE STAGING EXISTED FOR A REAL MEASUREMENT: `image2` takes its stream size from the first file it
+// reads, so a 1280x800 firmware frame followed by a 1920x1080 desktop produced a squashed video whose
+// identical screens differed by 0.12 - which made every reference picture cut from it unusable.
+// `scale=...:force_original_aspect_ratio=decrease,pad=...` makes every frame uniform INSIDE the filter
+// graph, which is the same normalisation without a second copy of every frame on disk.
 func (r *recording) encode(frames []string) {
-	stage := filepath.Join(filepath.Dir(r.path), "rec-frames")
-	defer os.RemoveAll(stage)
+	w, h := r.width, r.height
+	if w <= 0 || h <= 0 {
+		w, h = 1920, 1080
+	}
+
+	// ONE SYMLINK PER FRAME, NUMBERED IN CAPTURE ORDER. A LINK THAT CANNOT BE MADE IS A FRAME THAT
+	// CANNOT BE ENCODED, and it is skipped the same way the old staging skipped an unconvertible one -
+	// the recording is evidence, and a missing frame costs a video a gap, not a leg a run.
+	stage := filepath.Join(filepath.Dir(r.path), "rec-seq")
 	if err := os.MkdirAll(stage, 0o755); err != nil {
 		r.err = err
 		return
 	}
-	w, h := r.width, r.height
+	defer os.RemoveAll(stage)
+
 	n := 0
 	for _, src := range frames {
-		dst := filepath.Join(stage, fmt.Sprintf("frame-%04d.jpg", n))
-		cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-			"-i", src,
-			"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,"+
-				"pad=%d:%d:(ow-iw)/2:(oh-ih)/2", w, h, w, h),
-			"-q:v", "4", dst)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			fmt.Printf("  recording: could not convert %s: %s\n", filepath.Base(src),
-				firstLine(string(out)))
+		abs, err := filepath.Abs(src)
+		if err != nil {
+			continue
+		}
+		link := filepath.Join(stage, fmt.Sprintf("frame-%05d.png", n))
+		if err := os.Symlink(abs, link); err != nil {
+			fmt.Printf("  recording: could not link %s: %v\n", filepath.Base(src), err)
 			continue
 		}
 		n++
 	}
 	if n == 0 {
-		r.err = fmt.Errorf("no frame could be converted, so there is no video")
+		r.err = fmt.Errorf("no frame could be staged, so there is no video")
 		return
 	}
+
 	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
 		"-framerate", "1", "-start_number", "0",
-		"-i", filepath.Join(stage, "frame-%04d.jpg"),
+		"-i", filepath.Join(stage, "frame-%05d.png"),
+		"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,"+
+			"pad=%d:%d:(ow-iw)/2:(oh-ih)/2", w, h, w, h),
 		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
 		"-movflags", "+faststart", r.path)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		r.err = fmt.Errorf("ffmpeg: %v (%s)", err, firstLine(string(out)))
 		return
 	}
-	fmt.Printf("  recording: %d frame(s) -> %s\n", n, r.path)
+	fmt.Printf("  recording: %d frame(s) -> %s (%dx%d)\n", n, r.path, w, h)
 }
 
 func firstLine(s string) string {
