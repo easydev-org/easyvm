@@ -259,6 +259,27 @@ jobs:
               print("  %s: %d MiB" % (name, p.stat().st_size >> 20))
           PY
           ls -l "$WORK" | head -20
+          # = THE FILE MUST NOT STILL BE A ZSTD STREAM ================================
+          #
+          # MEASURED on anduinos (run at 8ae779e): `pull` reported `disk.raw complete (2.7 GiB)` and
+          # `zstd -d --sparse` was expected to replace it - but the firmware then answered
+          #
+          #     BdsDxe: No bootable option or device was found.
+          #
+          # and `qemu-img info` saw a 2727 MiB file, which is the COMPRESSED size. The same disk, the
+          # same client image and the same `pull` call all unpack correctly in the sandbox pod
+          # (137438953472 bytes), so the difference is in this job - and a magic-number check is what
+          # says which of the two happened instead of leaving it to a size that both have.
+          for f in "$WORK"/*.raw "$WORK"/*.qcow2; do
+            [ -f "$f" ] || continue
+            magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')
+            echo "  $(basename "$f"): $magic ($(stat -c %s "$f") bytes)"
+            if [ "$magic" = "28b52ffd" ]; then
+              echo "::error::$f IS STILL ZSTD-COMPRESSED (magic 28b52ffd). pull wrote the stream and" \
+                   "the unpack did not run; booting it can only fail."
+              exit 1
+            fi
+          done
 
       - name: put an ssh server in the disk before it boots
         # STREAMED, because this is ten minutes of `debugfs rdump`, a chroot `apt-get` and an
