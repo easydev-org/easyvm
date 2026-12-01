@@ -387,6 +387,10 @@ jobs:
             [ -d "$d" ] || continue
             cp -f "$d"/page-*.png       "$ev"/ 2>/dev/null || true
             cp -f "$d"/screen-at-failure.png "$ev"/ 2>/dev/null || true
+            # THE LAST FRAME A SMOKE KEPT, which is the still picture of a boot. A smoke publishes
+            # no disk and draws no page comparisons, so `last-frame.png` is the only image in its
+            # artifact and the thing a person looks at first.
+            cp -f "$d"/last-frame.png   "$ev"/ 2>/dev/null || true
             cp -f "$d"/*.log            "$ev"/ 2>/dev/null || true
             cp -f "$d"/*.mp4            "$ev"/ 2>/dev/null || true
           done
