@@ -8,7 +8,7 @@ import (
 //
 // `internal/run`'s `doWaitUntil` does
 //
-//	if facts, ok := e.Driver.(interface{ Facts() (map[string]string, error) }); !ok {
+//	if facts, ok := e.MachineDriver.(interface{ Facts() (map[string]string, error) }); !ok {
 //		return fail(s.Name, "this driver cannot report the facts a `wait_until:` waits on")
 //	}
 //

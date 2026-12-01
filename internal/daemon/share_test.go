@@ -281,18 +281,18 @@ func TestGuestDoesNotDialUnderTheLock(t *testing.T) {
 	dsrc := stripGoComments(string(body))
 	i := strings.Index(dsrc, "func (d *Driver) Guest() *guest.Client {")
 	if i < 0 {
-		t.Fatal("no `Driver.Guest`")
+		t.Fatal("no `MachineDriver.Guest`")
 	}
 	drest := dsrc[i:]
 	if end := strings.Index(drest[1:], "\nfunc "); end > 0 {
 		drest = drest[:end+1]
 	}
 	if strings.Contains(drest, "guest.Dial(") {
-		t.Fatal("`Driver.Guest` dials directly again, so a dead session is never noticed and a " +
+		t.Fatal("`MachineDriver.Guest` dials directly again, so a dead session is never noticed and a " +
 			"reboot leaves the next step writing into a closed socket")
 	}
 	if !strings.Contains(drest, "sess.Get()") {
-		t.Fatal("`Driver.Guest` does not ask the session for its connection")
+		t.Fatal("`MachineDriver.Guest` does not ask the session for its connection")
 	}
 }
 

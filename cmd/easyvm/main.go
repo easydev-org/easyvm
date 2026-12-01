@@ -30,16 +30,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/easydev-org/easyvm/internal/client"
 	"github.com/easydev-org/easyvm/internal/daemon"
 	"github.com/easydev-org/easyvm/internal/machine"
-	"github.com/easydev-org/easyvm/internal/protocol"
-	"github.com/easydev-org/easyvm/internal/qmp"
-	"github.com/easydev-org/easyvm/internal/walk"
 )
 
 const usage = `easyvm - drive a walkthrough YAML file against a machine
@@ -80,18 +76,10 @@ func main() {
 	}
 	args := os.Args[2:]
 	switch os.Args[1] {
-	case "check", "list":
-		os.Exit(cmdInspect(os.Args[1], args))
 	case "versions":
 		os.Exit(cmdVersions())
 	case "serve":
 		os.Exit(cmdServe(args))
-	case "run":
-		os.Exit(cmdRun(args))
-	case "create":
-		os.Exit(cmdCreate(args))
-	case "destroy":
-		os.Exit(cmdDestroy(args))
 	case "status":
 		os.Exit(cmdStatus(args))
 	case "stop":
@@ -110,94 +98,7 @@ func main() {
 
 // --- questions about a file, no machine involved ----------------------------------------
 
-func cmdInspect(mode string, args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "easyvm check: a walkthrough file is required")
-		return 2
-	}
-	path := args[0]
-	overrides := gatherOverrides(args[1:])
-	// `work` IS A RUN FACT THE FILE MAY NAME, so `check` resolves it the same way `run` does. A
-	// validator that could not resolve `{{ work }}` would refuse a file the daemon accepts, which
-	// makes it useless for the thing it exists for.
-	if _, ok := overrides["args.work"]; !ok {
-		overrides["args.work"] = filepath.Dir(absPath(path))
-	}
-	f, err := walk.Load(path, overrides)
-	if err != nil {
-		// THE ERROR IS THE OUTPUT. A validator that prints "invalid" and exits has made the
-		// reader open the file to find out why; this one already knows.
-		fmt.Fprintf(os.Stderr, "FAILED: %v\n", err)
-		return 1
-	}
-	// A KEY NAME IS CHECKED HERE, BEFORE ANY GUEST EXISTS.
-	//
-	// MEASURED on fedora-workstation's settings-window dismissal: the step said `input alt+F4`, and
-	// qemu's qcode table carries `f4` and not `F4`. `check` accepted the file, the action was
-	// `optional`, and the rejection only surfaced six runs later as the NEXT step reading a screen it
-	// could not see. A name that qemu will refuse is a fact about the file, so it belongs here.
-	if err := checkKeyNames(f); err != nil {
-		fmt.Fprintf(os.Stderr, "FAILED: %v\n", err)
-		return 1
-	}
 
-	fmt.Printf("%s: %s, %d step(s)\n", path, f.Name, len(f.Steps))
-	fmt.Printf("  guest: %dx%d, ssh %s@%d\n",
-		f.Resolution[0], f.Resolution[1], f.SSHUser, f.SSHPort)
-	fmt.Printf("  cpu:   %s (fixed; -cpu host is refused)\n", machine.CPUModel)
-	if len(f.Vars) > 0 {
-		names := make([]string, 0, len(f.Vars))
-		for k := range f.Vars {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		var rendered []string
-		for _, n := range names {
-			rendered = append(rendered, fmt.Sprintf("%s=%v", n, f.Vars[n]))
-		}
-		fmt.Printf("  vars:  %s\n", strings.Join(rendered, " "))
-	}
-
-	for _, s := range f.Steps {
-		keys := make([]string, 0, len(s.Spec))
-		for k := range s.Spec {
-			if k != "name" {
-				keys = append(keys, k)
-			}
-		}
-		sort.Strings(keys)
-		if mode == "check" {
-			fmt.Printf("  %2d %-44s %s\n", s.Index, s.Name, strings.Join(keys, ", "))
-			continue
-		}
-		fmt.Printf("%d\t%s\t%s\n", s.Index, s.Name, strings.Join(keys, ","))
-	}
-	return 0
-}
-
-// checkKeyNames refuses a walkthrough whose `key:` names are not qemu qcodes.
-//
-// IT WALKS EVERY STEP'S `key:` AND NOTHING ELSE. `click:`/`text:` carry no key names, and a chord is
-// the only place a name is written - `alt+f4`, `ctrl+alt+t`, `ret`.
-func checkKeyNames(f *walk.File) error {
-	for _, s := range f.Steps {
-		v, ok := s.Spec["key"]
-		if !ok {
-			continue
-		}
-		chord, ok := v.(string)
-		if !ok {
-			return fmt.Errorf("step %q: `key:` is %T, not a name", s.Name, v)
-		}
-		if chord == "" {
-			continue
-		}
-		if err := qmp.ValidateStroke(chord); err != nil {
-			return fmt.Errorf("step %q: %w", s.Name, err)
-		}
-	}
-	return nil
-}
 
 func cmdVersions() int {
 	fmt.Printf("cpu model  %s\n", machine.CPUModel)
@@ -213,7 +114,7 @@ func cmdVersions() int {
 	for _, tool := range []string{
 		"qemu-system-x86_64", "qemu-img",
 		"smbd", "dnsmasq", "ip", "iptables", "sysctl",
-		"ffmpeg", "tesseract",
+		"ffmpeg",
 	} {
 		if p, err := exec.LookPath(tool); err == nil {
 			fmt.Printf("%-18s %s\n", tool, p)
@@ -268,110 +169,6 @@ func cmdServe(args []string) int {
 	return 0
 }
 
-func cmdRun(args []string) int {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	work := fs.String("work", "", "the daemon's directory")
-	bootDisk := fs.String("boot-disk", "", "the disk a boot: step starts from")
-	out := fs.String("out", "", "where a compress: step writes")
-	// THE DEFAULT IS EMPTY, NOT "admin", AND THAT IS THE WHOLE ROOT CAUSE OF A WEEK OF ssh FAILURES.
-	//
-	// MEASURED (run 45915469545 and its predecessors, closed in the lab pod with the engine's own
-	// client): every disk in these repositories is built with `password admin1`. This flag used to
-	// default to "admin" and `cmdRun` sends `req.Password` to the daemon UNCONDITIONALLY, so a stage
-	// that did not pass `--password` (all of them but anduinos and pearos) handed the daemon "admin"
-	// while the guest's account was "admin1". The probe and every `ssh:` step then answered
-	//
-	//	ssh: unable to authenticate, attempted methods [none password], no supported methods remain
-	//
-	// on a guest whose sshd was active, listening, and reachable - the sshd log showed one
-	// "Connection closed by authenticating user vmuser [preauth]" per probe tick and ZERO
-	// "Failed password", because the client gives up before submitting a password the server has
-	// not offered a method for. That reads as a broken wire and sent a long investigation into ARP,
-	// MASQUERADE, FORWARD, NOTRACK, MTU and netfilter, none of which was ever at fault.
-	//
-	// AN EMPTY DEFAULT LETS THE VALUE COME FROM WHERE IT BELONGS: a caller's `--password`, or the
-	// walk's own `password:` (which stages pass through as an input). It cannot make a working setup
-	// fail - an empty password was never right for any guest here.
-	password := fs.String("password", "", "the guest account's password")
-	// FLAGS AFTER THE FILE ARE STILL FLAGS. Go's flag package stops at the first non-flag argument,
-	// so `easyvm run f.yaml --work /tmp/x` would leave --work unread and the work directory at its
-	// default - which is the invocation people actually type.
-	//
-	// AND A `--name=value` THAT IS NOT A FLAG IS THE FILE'S OWN VARIABLE, so it has to be taken out
-	// before `fs.Parse` sees it. THE TWO ARE THE SAME SHAPE ON THE COMMAND LINE and the flag package
-	// cannot tell them apart: `--shutdown=kill` is not declared here because it is a variable of the
-	// walkthrough, and `fs.Parse` answered
-	//
-	//	flag provided but not defined: -shutdown
-	//
-	// which is a usage error for something the help text advertises. Splitting them first is what
-	// makes `--shutdown=kill` and `--mirror=<url>` work at all - measured on this build, where
-	// passing either returned exit 2 before running a single step.
-	flags, named := splitVars(args)
-	if err := fs.Parse(flags); err != nil {
-		return 2
-	}
-	rest := fs.Args()
-	if len(rest) == 0 {
-		fmt.Fprintln(os.Stderr, "easyvm run: a walkthrough file is required")
-		return 2
-	}
-	file := rest[0]
-	if len(rest) > 1 {
-		if err := fs.Parse(rest[1:]); err != nil {
-			return 2
-		}
-	}
-	// A FILE THAT CANNOT LOAD IS REFUSED HERE, not by the daemon. The daemon would refuse it too,
-	// but the client has the file on disk and can say what is wrong without a round trip - and a
-	// client that hands over a broken file has made the daemon's log the place to look for a
-	// mistake that is not its own.
-	if _, err := walk.Load(file, map[string]string{
-		"args.out":  *out,
-		"args.work": workDirFor(file, *work),
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "FAILED: %v\n", err)
-		return 1
-	}
-
-	workDir := daemon.SocketDir(file, *work)
-	cl, err := connect(workDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n\n  A daemon owns the machine, so it must be started first:\n"+""+
-			"    easyvm serve --work %s\n  then this command again.\n", err, workDir)
-		return 3
-	}
-	defer cl.Close()
-
-	// THE FILE'S OWN VARIABLES COME FROM THE COMMAND LINE, because a run fact is not a property of
-	// the walkthrough: the same file runs against a throwaway overlay (`shutdown: kill`) and against
-	// a disk it owns (`shutdown: ssh`).
-	vars := named
-
-	resp, err := cl.Do(client.Request{
-		Command:  "run",
-		File:     absPath(file),
-		Work:     workDir,
-		BootDisk: *bootDisk,
-		Out:      *out,
-		Password: *password,
-		Vars:     vars,
-		// THE DAEMON'S OWN --novnc-port WINS, because the page's port is a fact about the
-		// machine's host rather than about this file. A client that passed one here would be
-		// overriding a decision it cannot see.
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "FAILED: %v\n", err)
-		return 1
-	}
-	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "REFUSED: %s\n", resp.Error)
-		return 1
-	}
-	printState(resp.State)
-	fmt.Printf("\n[easyvm] the daemon is driving it; `easyvm status --work %s` to follow\n", workDir)
-	return 0
-}
 
 func cmdStatus(args []string) int {
 	work, code := workArg("status", args)
@@ -630,106 +427,4 @@ func splitVars(args []string) (flags []string, vars map[string]string) {
 	return flags, vars
 }
 
-// cmdCreate starts a machine and leaves it running, for a sandbox pod.
-//
-// IT IS NOT `run` WITH A LONGER TIMEOUT. A bake ends by running out of steps; a sandbox has no steps
-// to run out of, and `destroy` is the only ending it has. The file still describes the machine - its
-// `boot:` steps are the shape - but no other step runs.
-func cmdCreate(args []string) int {
-	fs := flag.NewFlagSet("create", flag.ContinueOnError)
-	file := fs.String("file", "", "the walkthrough whose `boot:` describes the machine")
-	work := fs.String("work", "", "the daemon's directory")
-	password := fs.String("password", "admin", "the guest account's password")
-	disk := fs.String("boot-disk", "", "the disk to start, when the file does not name one")
-	timeout := fs.Duration("wait", 10*time.Minute, "how long to wait for the machine to be up")
-	set := map[string]string{}
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if *file == "" && fs.NArg() > 0 {
-		*file = fs.Arg(0)
-	}
-	if *file == "" {
-		fmt.Fprintln(os.Stderr, "easyvm create: a walkthrough file is required")
-		return 2
-	}
-	if *work == "" {
-		*work = filepath.Dir(*file)
-	}
-	cl, err := connect(*work)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 3
-	}
-	defer cl.Close()
 
-	resp, err := cl.Do(client.Request{
-		Command:  protocol.CommandCreate,
-		File:     *file,
-		BootDisk: *disk,
-		Password: *password,
-		Vars:     set,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "FAILED: %v\n", err)
-		return 1
-	}
-	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "REFUSED: %s\n", resp.Error)
-		return 1
-	}
-
-	// THE MACHINE IS UP WHEN `status` SAYS running, NOT WHEN THE REQUEST RETURNED. `create` returns at
-	// once and boots in the background, exactly as `run` does, because a request that blocked for a
-	// two-minute boot would make the client a supervisor.
-	deadline := time.Now().Add(*timeout)
-	for time.Now().Before(deadline) {
-		st, err := cl.Do(client.Request{Command: "status"})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "FAILED: %v\n", err)
-			return 1
-		}
-		if st.State != nil {
-			switch st.State.Status {
-			case "running":
-				fmt.Printf("[easyvm] the machine is up: %s\n", st.State.File)
-				if st.State.SSH != "" {
-					fmt.Printf("[easyvm] ssh: %s\n", st.State.SSH)
-				}
-				return 0
-			case "failed":
-				fmt.Fprintf(os.Stderr, "FAILED: %s: %s\n", st.State.Message, st.State.Error)
-				return 1
-			}
-		}
-		time.Sleep(2 * time.Second)
-	}
-	fmt.Fprintf(os.Stderr, "FAILED: the machine was not up within %s\n", *timeout)
-	return 1
-}
-
-// cmdDestroy stops a sandbox's machine and clears it, which is the only ending a sandbox has.
-func cmdDestroy(args []string) int {
-	work, code := workArg("destroy", args)
-	if code != 0 {
-		return code
-	}
-	cl, err := connect(work)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 3
-	}
-	defer cl.Close()
-
-	resp, err := cl.Do(client.Request{Command: protocol.CommandDestroy})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "FAILED: %v\n", err)
-		return 1
-	}
-	if !resp.OK {
-		fmt.Fprintf(os.Stderr, "REFUSED: %s\n", resp.Error)
-		return 1
-	}
-	fmt.Println("[easyvm] the machine was destroyed")
-	return 0
-}

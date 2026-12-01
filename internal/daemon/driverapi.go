@@ -1,22 +1,39 @@
-// Package run executes a walkthrough.
+package daemon
+
+// THE TYPES A MACHINE'S DRIVER IMPLEMENTS, AND THEY LIVE HERE BECAUSE THE EXECUTOR IS GONE.
 //
-// A STEP DOES ONE THING. That rule is from the Python implementation and it was earned: a step that
-// clicked and typed and then waited could not be re-run from the middle, could not be counted
-// honestly, and when it failed the log could not say which of the three had gone wrong.
-package run
+// = WHY THESE MOVED ===================================================================
+//
+// v0.0.5 deleted the walkthrough language: a walkthrough is a Python script that sends this daemon a
+// qemu argv, clicks, keys, an `ssh` command and its credentials. That deleted the only CONSUMER of
+// these interfaces - `internal/run`, the executor that turned `.walk` steps into calls - and with the
+// consumer gone there is no reason to keep the interfaces in a package of their own, imported by a
+// daemon that is their only implementation.
+//
+// SO `internal/run` AND `internal/walk` ARE DELETED, and the handful of types the daemon itself
+// implements and uses are here. WHAT IS NOT CARRIED OVER is everything that existed for a step
+// language: `Outcome`, `StepError`, the step dispatcher, the gate expressions, the OCR reader, the
+// journal's step records. None of them has a caller in the Python path, which was measured rather
+// than assumed: 50 hand-written legs call `vm.launch`, the client exposes no `create`, and no leg
+// sends a `create` verb.
+//
+// THE SHAPES ARE UNCHANGED. `MachineDriver`, `Frame`, `Machine` and `BootSpec` are the same declarations
+// `internal/run` had, because `*Driver` is their implementation and a changed method set would be a
+// changed implementation. What is gone is the rest of that package.
 
 import (
-	"fmt"
-	"strings"
+	"path/filepath"
 	"time"
 
 	"github.com/easydev-org/easyvm/internal/guest"
 )
 
-// Driver is everything a step may act through. A step reaches the machine only through this, which
-// is what makes a walkthrough testable without a guest.
-type Driver interface {
-	// Frame captures the screen, for a step that reads it or a failure that needs a picture.
+// MachineDriver is what the daemon's own machine implements.
+//
+// IT IS AN INTERFACE RATHER THAN THE CONCRETE `*Driver` SO A TEST CAN STAND IN FOR A MACHINE: several
+// tests drive the daemon's command handler with a fake, and a fake needs something to implement.
+type MachineDriver interface {
+	// Frame captures the screen, for a caller that reads it or a failure that needs a picture.
 	Frame() (Frame, error)
 	// Click presses and releases at a point.
 	Click(x, y int) error
@@ -28,11 +45,11 @@ type Driver interface {
 	Stroke(modifiers []string, key string) error
 	// Type types text at the current focus.
 	Type(text string, perChar time.Duration) (unsupported []rune, err error)
-	// Guest is the ssh connection, when the step needs one.
+	// Guest is the ssh connection, when a caller needs one.
 	Guest() *guest.Client
-	// Machine is the running instance, for a step that starts or stops it.
+	// Machine is the running instance, for a caller that starts or stops it.
 	Machine() Machine
-	// Log writes one line, tagged with the step.
+	// Log writes one line.
 	Log(msg string)
 }
 
@@ -46,110 +63,35 @@ type Frame interface {
 	Words() []string
 }
 
-// Machine is the part of a running guest a step can change.
+// Machine is the part of a running guest a caller can change.
 type Machine interface {
-	// Boot starts the machine this step describes.
-	//
-	// IT TAKES THE DESCRIPTION RATHER THAN READING ONE. A driver that consulted the step's own
-	// fields would need to know which of `iso:`, `recovery:` and `os:` meant what - and that
-	// mapping is the thing this call exists to make single-sourced.
+	// Boot starts the machine this description names.
 	Boot(spec BootSpec) error
 	// Stop shuts down by a NAMED method, or reports that it cannot.
-	//
-	// `grace` IS THE STEP'S OWN `timeout:`, AND IT USED TO BE IGNORED. The daemon waited a hard-coded
-	// five minutes for a guest to power off, so a stage whose file said `timeout: 600` still saw
-	// "the guest did not power off within 5m0s" - MEASURED on bsd/freebsd/steps/ssh.yaml, whose guest
-	// had just written xfce and a display manager and was shutting down correctly, only slowly. The
-	// kill that followed left a filesystem that needed a replay, and the next stage's disk had
-	// `/usr/local/bin/sudo` missing entirely because of it.
-	//
-	// A ZERO GRACE MEANS THE DEFAULT, so a caller that does not care keeps the old behaviour.
 	Stop(method string, grace time.Duration) error
 	// Reboot resets and waits for it to come back.
 	Reboot() error
 	// IsRunning reports whether qemu is still there.
 	IsRunning() bool
 	// PressPowerButton asks the guest to shut down through ACPI, the way a physical power button
-	// does. It SENDS NOTHING ELSE: the wait is `wait_until: stopped`, so the file can see both halves.
+	// does. It SENDS NOTHING ELSE: the wait is the caller's.
 	PressPowerButton() error
-	// ResetBoot resets the machine through QMP - the same request the ACPI reset pin makes, without
-	// needing a guest-side handler.
+	// ResetMachine resets the machine through QMP - the same request the ACPI reset pin makes,
+	// without needing a guest-side handler.
 	ResetMachine() error
 	// GuestAgent runs one `qemu-guest-agent` command and returns its output. The commands are the
 	// protocol's own: ping, info, shutdown, exec, file-read, file-write, set-time, interfaces.
 	GuestAgent(command string, args map[string]any) (string, error)
 	// ReleaseDiff deletes the throwaway diff the machine ran on and proves the base it read
-	// through was not written to. It is idempotent: a run that flattened already released it.
-	//
-	// IT IS SEPARATE FROM Stop BECAUSE THE TWO HAVE DIFFERENT OWNERS. `shutdown:` stops the
-	// machine; `compress:` is the step that reads the diff and then releases it. A `shutdown:`
-	// that deleted the diff first would leave the next step with nothing to flatten - which is
-	// the bug the Python implementation hit on its first real `compress:` run.
+	// through was not written to. It is idempotent.
 	ReleaseDiff() error
 }
 
-// Outcome is what a step produced.
+// BootSpec is the machine a caller describes in one call.
 //
-// A FAILED STEP IS NOT IN `Answered`. That distinction is from the Python implementation and it
-// matters: a run that reports "13 of 14 answered" must not have counted the one that clicked and
-// then failed its own check, or the transcript disagrees with the verdict.
-type Outcome struct {
-	// Answered is true when the step ran and its own check, if it had one, passed.
-	Answered bool
-	// Optional marks a step whose failure does not fail the stage. Only for a check whose
-	// NEGATIVE result is information - never for the claim the stage exists to make.
-	Optional bool
-	// Err is why it failed.
-	Err error
-}
-
-// StepError is a failure with the sentence a reader needs.
-type StepError struct {
-	Step string
-	// What says what went wrong, in the imperative where possible.
-	What string
-	// Screen is the text on screen at the time, when there was one.
-	Screen string
-}
-
-func (e *StepError) Error() string {
-	msg := fmt.Sprintf("%s: %s", e.Step, e.What)
-	if e.Screen != "" {
-		msg += "\n  last screen: " + e.Screen
-	}
-	return msg
-}
-
-// fail builds a StepError.
-func fail(step, format string, args ...any) error {
-	return &StepError{Step: step, What: fmt.Sprintf(format, args...)}
-}
-
-// failWithScreen is the same, with the screen appended - and the screen is what turns "did not
-// appear" into a diagnosis.
-func failWithScreen(step string, d Driver, format string, args ...any) error {
-	e := &StepError{Step: step, What: fmt.Sprintf(format, args...)}
-	if f, err := d.Frame(); err == nil {
-		if words := f.Words(); len(words) > 0 {
-			text := strings.Join(words, " ")
-			if len(text) > 200 {
-				text = text[:200]
-			}
-			e.Screen = text
-		}
-		if p := f.Path(); p != "" {
-			e.Screen += fmt.Sprintf("\n  frame: %s", p)
-		}
-	}
-	return e
-}
-
-// BootSpec is what a `boot:` step says, in the shape the driver needs.
-//
-// THE FIELDS ARE PATHS AND NAMES, NOT DECISIONS. Which firmware to load, whether to attach a
-// recovery image and whether discard is safe are decided by internal/machine from what is here -
-// because those depend on each other, and a caller that decided them separately would get one of
-// them wrong.
+// `Verbatim` IS THE WHOLE POINT OF v0.0.5: the caller writes the qemu argv and this daemon adds only
+// what it owns (`-qmp`, `-vnc`, and `-serial` when the vector has none). A caller that writes the
+// whole vector gets exactly that vector, so a leg's qemu command is a leg's decision.
 type BootSpec struct {
 	// OS is windows, linux, macos, bsd or android.
 	OS string
@@ -243,3 +185,11 @@ type BootSpec struct {
 	// Dir is the step's `dir:`.
 	Dir string
 }
+
+// ConsolePath is where a machine's serial output is written.
+//
+// IT LIVES HERE RATHER THAN IN THE DELETED PACKAGE because `/api/state` promises this exact filename:
+// it reports the file's byte count and how long it has been idle, which is how a caller tells a boot
+// in progress from a boot that stalled. Two places that spell it differently is a promise that is
+// true of one of them.
+func ConsolePath(work string) string { return filepath.Join(work, "console.log") }

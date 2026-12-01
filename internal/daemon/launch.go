@@ -40,7 +40,6 @@ import (
 	"github.com/easydev-org/easyvm/internal/adb"
 	"github.com/easydev-org/easyvm/internal/guest"
 	"github.com/easydev-org/easyvm/internal/protocol"
-	"github.com/easydev-org/easyvm/internal/run"
 )
 
 // launch boots the machine the caller described and leaves it running.
@@ -84,7 +83,7 @@ func (d *Daemon) launch(req Request) Response {
 		port = req.SSH.Port
 	}
 
-	drv, closeDriver, err := newDriverCore(d, nil, d.work, disk, port, user, password, nil)
+	drv, closeDriver, err := newDriverCore(d, d.work, disk, port, user, password, nil)
 	if err != nil {
 		d.abandonSlot(slot, err)
 		return Response{OK: false, Error: fmt.Sprintf("the machine could not be prepared: %v", err)}
@@ -102,7 +101,7 @@ func (d *Daemon) launch(req Request) Response {
 	if req.Overlay != nil {
 		overlay = *req.Overlay
 	}
-	spec := run.BootSpec{
+	spec := BootSpec{
 		Disk:      disk,
 		Args:      req.Args,
 		Verbatim:  true,

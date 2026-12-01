@@ -46,7 +46,6 @@ func TestAssertedToolsAreInstalled(t *testing.T) {
 		"iptables":      "iptables",
 		"sysctl":        "procps",
 		"ffmpeg":        "ffmpeg",
-		"tesseract":     "tesseract-ocr",
 		"debugfs":       "e2fsprogs",
 		"xorriso":       "xorriso",
 		"genisoimage":   "genisoimage",
@@ -204,7 +203,6 @@ func TestTheDaemonPackagesAreTheOnesThatCarryTheDaemons(t *testing.T) {
 		"smbd":      "samba",         // NOT samba-common-bin: that has the libraries and smbclient
 		"qemu-img":  "qemu-utils",    // not qemu-system-x86
 		"sysctl":    "procps",        //
-		"tesseract": "tesseract-ocr", //
 		"7z":        "p7zip-full",    //
 		"mformat":   "mtools",        // not dosfstools
 	}

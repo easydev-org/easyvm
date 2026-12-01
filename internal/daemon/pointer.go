@@ -42,13 +42,11 @@ func xyOf(command string, req protocol.Request) (int, int, error) {
 // A SCREENSHOT IS THE MEASUREMENT, not a constant: the resolution is a property of the adapter the boot
 // gave the guest, and a microvm draws 720x400 where a full machine draws 1920x1080.
 func (d *Daemon) frameSize() (int, int) {
-	d.mu.Lock()
-	drv := d.ex
-	d.mu.Unlock()
-	if drv == nil || drv.Driver == nil {
+	slot, phase := d.slot()
+	if slot == nil || phase != slotRunning || slot.driver == nil {
 		return 0, 0
 	}
-	f, err := drv.Driver.Frame()
+	f, err := slot.driver.Frame()
 	if err != nil {
 		return 0, 0
 	}

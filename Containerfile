@@ -82,9 +82,10 @@ ARG DEBIAN_SNAPSHOT="20260819T142328Z"
 # THE VERDICT
 #   ffmpeg            frames to a video. A recording is the one artefact that shows an installer
 #                     doing something no log line mentions.
-#   tesseract-ocr     `expect:` and `until:` read text off the screen.
-#   tesseract-ocr-eng ...and the language pack: without it tesseract runs, exits zero and reads
-#                     nothing, which looks exactly like a blank screen.
+#   (NO OCR)          tesseract USED TO BE HERE, for the walkthrough language's `expect:` and
+#                     `until:`. That language is deleted: a page is judged by comparing the frame with
+#                     a reference PICTURE in Python, which is a subtraction rather than a reading,
+#                     and nothing in this image runs tesseract any more.
 #
 # THE DISK TOOLS
 #   e2fsprogs         debugfs: read a file out of a finished ext4 disk without mounting it.
@@ -144,8 +145,6 @@ RUN set -eux; \
         samba \
         samba-common-bin \
         ffmpeg \
-        tesseract-ocr \
-        tesseract-ocr-eng \
         e2fsprogs \
         xorriso \
         genisoimage \
@@ -224,7 +223,7 @@ RUN set -eux; \
     dnsmasq --version | head -1; \
     ip -V; \
     iptables --version; \
-    command -v sysctl ffmpeg tesseract debugfs xorriso genisoimage mformat mcopy mdir mmd 7z aria2c unzstd wimlib-imagex; \
+    command -v sysctl ffmpeg debugfs xorriso genisoimage mformat mcopy mdir mmd 7z aria2c unzstd wimlib-imagex; \
     /usr/local/bin/easyvm versions
 
 # THE CONTAINER MUST BE STARTED WITH THE TUN DEVICE AND NET_ADMIN, AND THE PROGRAM REFUSES AT
@@ -262,7 +261,6 @@ VOLUME ["/work"]
 # WHAT THIS STAGE HAS THAT A BARE RUNNER DOES NOT, AND WHY EACH IS NEEDED:
 #
 #	qemu-img, qemu-system-x86_64   spawned by name in the package under test
-#	tesseract                      the OCR steps read real screens
 #	smbd, swtpm, OVMF              `share_serve:`, the Windows install, every UEFI guest
 #	/dev/net/tun, /dev/kvm         at RUN time only; `behaviour` asks for them explicitly
 #

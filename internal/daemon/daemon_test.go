@@ -2,14 +2,12 @@ package daemon
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/easydev-org/easyvm/internal/client"
 	"github.com/easydev-org/easyvm/internal/protocol"
-	"github.com/easydev-org/easyvm/internal/run"
 )
 
 // THESE TESTS DRIVE THE REAL TRANSPORT. A daemon tested by calling its methods directly would prove
@@ -146,43 +144,6 @@ func TestTheDaemonListensOnItsPort(t *testing.T) {
 	t.Cleanup(func() { d.requestShutdown() })
 }
 
-// A REQUEST FOR A SECOND RUN WHILE ONE IS GOING IS REFUSED WITH THE STATE.
-//
-// The machine has one state, so two runs at once is a question with no good answer - and the refusal
-// says WHERE the current run is, which is what the caller actually needs.
-func TestSecondRunIsRefused(t *testing.T) {
-	work, d := startDaemon(t)
-
-	// Pretend a run is in progress, so this tests the decision rather than the walkthrough.
-	d.mu.Lock()
-	// A REAL Executor with no driver is enough: the test is about the DECISION to refuse, not
-	// about a walkthrough. Using the real type means the test cannot pass against a stub that the
-	// production code would not accept.
-	d.ex = &run.Executor{}
-	// `Started` IS NOW, BECAUSE A RUN THAT STARTED LONG AGO IS ASSUMED ABANDONED. A zero time here is
-	// the year 1, which the staleness rule correctly reads as "nobody has touched this in two thousand
-	// years" - so the test would be asserting the abandonment path rather than the refusal.
-	d.st = State{Status: "running", Step: "install openssh", StepIndex: 7, StepCount: 29,
-		Started: time.Now()}
-	d.mu.Unlock()
-
-	cl, err := client.Dial(work)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cl.Close()
-
-	resp, _ := cl.Do(client.Request{Command: "run", File: "/tmp/nothing.yaml"})
-	if resp.OK {
-		t.Fatal("a second run must be refused while one is in progress")
-	}
-	if !strings.Contains(resp.Error, "install openssh") {
-		t.Fatalf("the refusal must say where the current run is; got %q", resp.Error)
-	}
-	if resp.State == nil || resp.State.StepIndex != 7 {
-		t.Fatalf("the refusal must carry the state; got %+v", resp.State)
-	}
-}
 
 // AN UNKNOWN COMMAND LISTS THE ONES THAT EXIST.
 func TestUnknownCommandIsRefused(t *testing.T) {
@@ -197,7 +158,7 @@ func TestUnknownCommandIsRefused(t *testing.T) {
 	if resp.OK {
 		t.Fatal("an unknown command must be refused")
 	}
-	for _, want := range []string{"run", "status", "stop"} {
+	for _, want := range []string{"status", "stop"} {
 		if !strings.Contains(resp.Error, want) {
 			t.Fatalf("the refusal should list %q; got %q", want, resp.Error)
 		}
@@ -212,47 +173,3 @@ func TestUnknownCommandIsRefused(t *testing.T) {
 // it. That is stated in `ServeOptions.HTTPAddr`'s documentation rather than in a file mode, and a test
 // that read a file permission would pass on a transport nobody uses.
 
-// A RUN OF A FILE THAT DOES NOT LOAD FAILS THE RUN AND CANNOT BE ASKED AGAIN BY ACCIDENT.
-func TestBadFileFailsTheRun(t *testing.T) {
-	work, d := startDaemon(t)
-	bad := filepath.Join(t.TempDir(), "bad.yaml")
-	if err := os.WriteFile(bad, []byte("name: bad\nrecording_resolution: [1920, 1080]\nsteps:\n  - name: x\n    nonsense: 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cl, err := client.Dial(work)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cl.Close()
-
-	resp, _ := cl.Do(client.Request{Command: "run", File: bad, Work: work})
-	if !resp.OK {
-		t.Fatalf("the request itself should be accepted; the failure is the run's: %s", resp.Error)
-	}
-	// THE DAEMON'S OWN COPY MUST HAVE MOVED, or the client is talking to a different instance.
-	if got := d.snapshot(); got.Status == "idle" {
-		t.Fatalf("the daemon's state never left idle after an accepted run; the client and the "+
-			"daemon are not the same instance (state %+v)", got)
-	}
-	// The run is asynchronous, so the failure arrives in the state.
-	deadline := time.Now().Add(10 * time.Second)
-	var last State
-	for time.Now().Before(deadline) {
-		st, _ := cl.Do(client.Request{Command: "status"})
-		if st.State != nil {
-			last = *st.State
-		}
-		if st.State != nil && st.State.Status == "failed" {
-			// THE SENTENCE CHANGED WITH THE VOCABULARY: a step with no known verb is refused by
-			// naming the nine there are, and `nonsense:` is the key that put it there.
-			if !strings.Contains(st.State.Error, "nonsense") &&
-				!strings.Contains(st.State.Error, "names no verb") {
-				t.Fatalf("the failure must name the key; got %q", st.State.Error)
-			}
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("a file that cannot load never reported failure; last state was %+v", last)
-}

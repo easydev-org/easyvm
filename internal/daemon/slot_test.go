@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/easydev-org/easyvm/internal/guest"
-	"github.com/easydev-org/easyvm/internal/run"
+	"github.com/easydev-org/easyvm/internal/protocol"
 )
 
 // THE SLOT IS THE ONE PLACE "MAY A MACHINE START" IS DECIDED, AND IT DECIDES IT ATOMICALLY.
@@ -150,9 +150,10 @@ func TestDestroyIsNotVisibleUntilTheTeardownFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A DESTROY RUNNING IN THE BACKGROUND, as the real one does.
+	// A STOP RUNNING IN THE BACKGROUND, as the real one does. `destroy` WAS THE SANDBOX VERB and it
+	// was deleted with the `.walk` language; `stop` is the one verb that ends a `launch` machine now.
 	done := make(chan Response, 1)
-	go func() { done <- d.destroySandbox() }()
+	go func() { done <- d.handle(Request{Command: protocol.CommandStop}) }()
 	<-closing
 
 	// WHILE IT IS CLOSING, THE SLOT IS STILL TAKEN - and the answer is "retry", not "build one".
@@ -162,7 +163,7 @@ func TestDestroyIsNotVisibleUntilTheTeardownFinishes(t *testing.T) {
 			"is still closing", err)
 	}
 	// AND THE MACHINE IS NOT HANDED OUT TO A STEP either.
-	if err := d.withMachine(func(run.Driver) error { return nil }); !errors.Is(err, ErrNoMachine) {
+	if err := d.withMachine(func(MachineDriver) error { return nil }); !errors.Is(err, ErrNoMachine) {
 		t.Fatalf("during the teardown `withMachine` returned %v, wanted ErrNoMachine", err)
 	}
 
@@ -225,7 +226,7 @@ type fakeOSMachine struct {
 	running bool
 }
 
-func (m fakeOSMachine) Boot(run.BootSpec) error          { return nil }
+func (m fakeOSMachine) Boot(BootSpec) error          { return nil }
 func (m fakeOSMachine) Stop(string, time.Duration) error { return nil }
 func (m fakeOSMachine) Reboot() error                    { return nil }
 func (m fakeOSMachine) IsRunning() bool                  { return m.running }
@@ -237,7 +238,7 @@ func (m fakeOSMachine) GuestAgent(string, map[string]any) (string, error) {
 }
 func (m fakeOSMachine) OS() string { return m.os }
 
-func (d *fakeOSDriver) Frame() (run.Frame, error)                  { return nil, errors.New("fake") }
+func (d *fakeOSDriver) Frame() (Frame, error)                  { return nil, errors.New("fake") }
 func (d *fakeOSDriver) Click(int, int) error                       { return errors.New("fake") }
 func (d *fakeOSDriver) DoubleClick(int, int) error                 { return errors.New("fake") }
 func (d *fakeOSDriver) Key(string) error                           { return errors.New("fake") }
@@ -245,6 +246,6 @@ func (d *fakeOSDriver) Stroke([]string, string) error              { return erro
 func (d *fakeOSDriver) Type(string, time.Duration) ([]rune, error) { return nil, errors.New("fake") }
 func (d *fakeOSDriver) Guest() *guest.Client                       { return nil }
 func (d *fakeOSDriver) Log(string)                                 {}
-func (d *fakeOSDriver) Machine() run.Machine {
+func (d *fakeOSDriver) Machine() Machine {
 	return fakeOSMachine{os: d.os, running: d.running}
 }

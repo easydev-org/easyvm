@@ -37,7 +37,6 @@ import (
 	"github.com/easydev-org/easyvm/internal/keys"
 	"github.com/easydev-org/easyvm/internal/protocol"
 	"github.com/easydev-org/easyvm/internal/qmp"
-	"github.com/easydev-org/easyvm/internal/run"
 )
 
 // The wire types live in internal/protocol so the client can import them without importing this
@@ -66,8 +65,6 @@ type Daemon struct {
 	mu  sync.Mutex
 	// st is the current state, guarded by mu.
 	st State
-	// ex is the executor of the run in progress, nil when idle.
-	ex *run.Executor
 	// done is closed when the current run finishes.
 	done chan struct{}
 	// stopping asks the run to stop at the next step boundary.
@@ -98,7 +95,7 @@ type Daemon struct {
 	// SO THEY ARE ONE STRUCT, and the invariants are the struct's own: a `slot` with a `driver` has a
 	// `close`; `closing` is set only while `close` runs; and `owner` says who may end it.
 	machine *machineSlot
-	// qmpReg is THE PROCESS'S ONE QMP REGISTRY, and it lives here rather than on a Driver because
+	// qmpReg is THE PROCESS'S ONE QMP REGISTRY, and it lives here rather than on a MachineDriver because
 	// "this process may have one QMP client per socket" is a fact about the process.
 	//
 	// IT USED TO BE A DRIVER FIELD, AND `Boot` REPLACED IT ON EVERY BOOT. The recorder's sampler
@@ -137,7 +134,7 @@ type machineSlot struct {
 	// phase is the state machine. Guarded by Daemon.mu.
 	phase slotPhase
 	// driver is what steps act through. Nil only while `starting` has not produced one yet.
-	driver run.Driver
+	driver MachineDriver
 	// close stops everything the driver owns. IT IS SET BY `newMachineSlot` AND NEVER AFTERWARDS, so
 	// a slot with a driver has a closer - which is how a machine became unreachable once.
 	close func()
@@ -210,7 +207,7 @@ func (o machineOwner) String() string {
 //
 // THE PAIRING IS THE CONSTRUCTOR'S JOB, so there is no way to publish a driver whose closer is
 // missing - which is how a machine became unreachable and held /dev/kvm until the container died.
-func newMachineSlot(driver run.Driver, close func(), owner machineOwner) *machineSlot {
+func newMachineSlot(driver MachineDriver, close func(), owner machineOwner) *machineSlot {
 	return &machineSlot{
 		phase:   slotRunning,
 		driver:  driver,
@@ -290,7 +287,7 @@ func (d *Daemon) reserveLocked(owner machineOwner) error {
 // IT REFUSES IF THE SLOT IS NO LONGER THE ONE THAT WAS RESERVED, which is what stops a run that was
 // abandoned - or a `destroy` that arrived while the boot was working - from installing a live machine
 // into a slot that no longer belongs to it.
-func (d *Daemon) publish(slot *machineSlot, driver run.Driver, close func()) error {
+func (d *Daemon) publish(slot *machineSlot, driver MachineDriver, close func()) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.machine != slot || slot.phase != slotStarting {
@@ -360,7 +357,7 @@ func (e *ErrMachineRunning) Error() string {
 }
 
 // driverOS is the family a driver reports, for a message. Empty when it has none yet.
-func driverOS(drv run.Driver) string {
+func driverOS(drv MachineDriver) string {
 	if drv == nil {
 		return ""
 	}
@@ -476,8 +473,6 @@ func (d *Daemon) Serve(opts ServeOptions) error {
 func (d *Daemon) requestShutdown() {
 	d.mu.Lock()
 	d.stopping = true
-	ex := d.ex
-	done := d.done
 	// THE MACHINE IS STOPPED HERE TOO, AND THROUGH THE SLOT RATHER THAN A FLAG BESIDE IT.
 	//
 	// A sandbox's machine is not part of any run loop, so a container stop that only waited for `ex`
@@ -494,17 +489,6 @@ func (d *Daemon) requestShutdown() {
 		closeFn()
 	}
 
-	if ex != nil {
-		// THE MACHINE IS STOPPED HERE, NOT BY THE RUN LOOP, because the run loop may be blocked in
-		// a step that waits for a guest which will never answer.
-		ex.StopNow("kill")
-		if done != nil {
-			select {
-			case <-done:
-			case <-time.After(15 * time.Second):
-			}
-		}
-	}
 	d.mu.Lock()
 	select {
 	case <-d.shutdown:
@@ -522,7 +506,6 @@ func (d *Daemon) handle(req Request) Response {
 		return Response{OK: true, State: &st}
 
 	case "run":
-		return d.startRun(req)
 
 	// THE v0.0.5 SURFACE. `launch` replaces `run` and `create`; the rest are the operations a Python
 	// walkthrough needs after it, each taking its own credentials.
@@ -539,28 +522,42 @@ func (d *Daemon) handle(req Request) Response {
 	case protocol.CommandStopRecording:
 		return d.stopRecording()
 
-	case protocol.CommandCreate:
-		return d.startSandbox(req)
 
-	case protocol.CommandDestroy:
-		return d.destroySandbox()
 
 	case protocol.CommandStop:
+		// `stop` IS `destroy` FOR A `launch` MACHINE: mark the slot as stopping UNDER THE LOCK, take
+		// its closer, release, then wait for the teardown. A caller that failed mid-walkthrough gets
+		// /dev/kvm back. THERE IS NO OTHER KIND OF MACHINE - the walk executor this used to branch on
+		// was deleted with the `.walk` language.
+		//
+		// THE PHASE IS SET INSIDE THE LOCK, and that is the property `TestDestroyIsNotVisibleUntilThe
+		// TeardownFinishes` measures: a `stop` that released the lock before marking the slot would
+		// leave a window in which a second caller saw `running` and started a second qemu.
 		d.mu.Lock()
-		ex := d.ex
-		d.stopping = true
-		d.mu.Unlock()
-		if ex == nil {
-			// A `launch` MACHINE HAS NO EXECUTOR TO STOP, so `stop` is `destroy`: close the slot and
-			// wait for the teardown. Without this, a Python caller that failed mid-walkthrough had no
-			// way to release /dev/kvm except the older `destroy` verb.
-			if slot, phase := d.slot(); slot != nil && phase == slotRunning && slot.owner == ownerLaunch {
-				return d.destroySandbox()
-			}
+		slot := d.machine
+		if slot == nil || slot.phase == slotAbsent || slot.phase == slotStopping {
+			d.mu.Unlock()
 			return Response{OK: false, Error: "nothing is running"}
 		}
-		ex.StopNow("kill")
-		st := d.snapshot()
+		slot.phase = slotStopping
+		closeFn := slot.close
+		d.mu.Unlock()
+
+		// THE TEARDOWN RUNS WITHOUT THE LOCK: `closeFn` kills a qemu and waits for it, stops an smbd
+		// and verifies an overlay - none of which may block `status`, the console page, or a second
+		// `stop` trying to help.
+		if closeFn != nil {
+			closeFn()
+		}
+		// AND THE SLOT IS PUBLISHED `absent` ONLY AFTER THE CLOSE HAS FINISHED, which is the property
+		// `TestDestroyIsNotVisibleUntilTheTeardownFinishes` measures: a slot freed before its qemu is
+		// gone lets the next caller start a second one on a disk the first is still writing.
+		d.release(slot)
+		d.mu.Lock()
+		d.st.Status = "destroyed"
+		d.st.Message = "the machine was stopped"
+		st := d.st
+		d.mu.Unlock()
 		return Response{OK: true, State: &st}
 
 	case "shutdown":
@@ -709,108 +706,10 @@ func (d *Daemon) handle(req Request) Response {
 		})
 	}
 	return Response{OK: false, Error: fmt.Sprintf("%q is not a command; use launch, ssh, qga, "+
-		"startrecording, stoprecording, run, create, status, stop, destroy, shutdown, ping, "+
+		"startrecording, stoprecording, status, stop, shutdown, ping, "+
 		"screenshot, click, double, key or type", req.Command)}
 }
 
-// startRun begins a walkthrough in the background and returns at once.
-//
-// IT DOES NOT WAIT. A `run` that blocked until the walkthrough finished would make the client a
-// supervisor and the daemon unreachable for the whole run - which defeats the reason it is a
-// daemon. The client that needs the verdict polls `status`.
-func (d *Daemon) startRun(req Request) Response {
-	if req.File == "" {
-		return Response{OK: false, Error: "`run` needs a walkthrough file"}
-	}
-
-	d.mu.Lock()
-	// A RUN IN PROGRESS IS A REFUSAL, AND IT IS THE RUN RATHER THAN THE MACHINE THAT SAYS SO.
-	//
-	// The two are different facts: a machine can be up with no run (a `create` sandbox), and a run can
-	// be preparing a disk with no machine yet. This is the only place that asks about the RUN.
-	if d.ex != nil {
-		st := d.st
-		slot := d.machine
-		alive := true
-		if slot == nil || slot.driver == nil {
-			// A RUN THAT HAS MADE NO MACHINE YET IS EITHER STILL PREPARING OR ABANDONED, AND TIME TELLS
-			// THEM APART. AN HOUR is longer than any preparation here - the longest is an overlay
-			// create plus an ISO copy, minutes - and shorter than a real install.
-			alive = time.Since(st.Started) < time.Hour
-		} else if m, ok := slot.driver.Machine().(interface{ IsRunning() bool }); ok {
-			alive = m.IsRunning()
-		}
-		d.mu.Unlock()
-		if alive {
-			return Response{OK: false,
-				Error: fmt.Sprintf("a run is already in progress (step %q); stop it first", st.Step),
-				State: &st}
-		}
-		// THE RUN IS DEAD: its machine exited and `stop` cannot end a goroutine blocked on a guest that
-		// will never answer. Taking the slot back is what un-wedges the daemon, which otherwise
-		// answers `a run is already in progress` to every later leg for the life of the process.
-		//
-		// The abandoned goroutine is left to fail on its own read; its own `d.ex = nil` is guarded by
-		// the same lock and cannot resurrect it.
-		d.mu.Lock()
-		if d.ex != nil {
-			d.ex = nil
-			slot2 := d.machine
-			d.machine = nil
-			d.st.Status = "failed"
-			d.st.Error = "the machine went away while a step was running; the run was abandoned"
-			d.stopping = false
-			d.mu.Unlock()
-			if slot2 != nil && slot2.close != nil {
-				// THE DEAD MACHINE IS STILL CLOSED, or its qemu's file descriptors and the tap outlive
-				// it - the abandoned goroutine will not do it, because it is blocked on the read that
-				// made the machine look dead in the first place.
-				slot2.close()
-			}
-		} else {
-			d.mu.Unlock()
-		}
-		d.mu.Lock()
-	}
-
-	// A NEW RUN CLEARS THE STOP FLAG, AND NOT CLEARING IT COST TWO LEGS.
-	//
-	// `stop` sets `d.stopping` so the executor returns at the next step boundary. NOTHING SET IT BACK,
-	// so the flag stayed set for the LIFE OF THE DAEMON - and every later `run` was refused by its own
-	// first step:
-	//
-	//	=== finished rc=0
-	//	status: finished step 0/31 ""
-	//	/dsk/os/macos/run-setup/macos15-setup.mp4   0 MiB
-	//
-	// A leg that "finished" without running a step, and a video of nothing.
-	d.stopping = false
-	// THE DAEMON'S OWN DIRECTORY WINS, ALWAYS. A client that named a different one would put the
-	// frames in one place and the disk in another.
-	work := d.work
-	if work == "" {
-		work = filepath.Dir(req.File)
-	}
-	// THE SLOT IS RESERVED HERE, BEFORE THE GOROUTINE STARTS, so a second `run` or `create` arriving a
-	// microsecond later is refused by a claim that already exists rather than by a race it might win.
-	if err := d.reserveLocked(ownerRun); err != nil {
-		d.mu.Unlock()
-		return Response{OK: false, Error: err.Error()}
-	}
-	d.st = State{
-		Status:  "starting",
-		File:    req.File,
-		Started: time.Now(),
-	}
-	done := make(chan struct{})
-	d.done = done
-	d.mu.Unlock()
-
-	go d.runWalkthrough(req, work, done)
-
-	st := d.snapshot()
-	return Response{OK: true, State: &st}
-}
 
 // snapshot copies the state under the lock.
 func (d *Daemon) snapshot() State {
@@ -865,7 +764,7 @@ func (d *Daemon) withMeasuredFacts(st State) State {
 	st.QEMU = &protocol.QEMUState{Running: running, PID: pid, Phase: phase}
 
 	// --- the console ----------------------------------------------------------------------
-	path := run.ConsolePath(d.work)
+	path := ConsolePath(d.work)
 	var size int64
 	var idle float64
 	if fi, err := os.Stat(path); err == nil {
@@ -962,7 +861,7 @@ func (d *Daemon) withQMP(what string, op func(*qmp.Conn) error) Response {
 	// is closed`, every time. Both use the same `*Driver` and the same one connection; the sampler
 	// recovers through `qmpRetry` and this path did not, because `interactiveConn` handed out the
 	// cached connection and the command ran on it exactly once.
-	err := d.withMachine(func(drv run.Driver) error {
+	err := d.withMachine(func(drv MachineDriver) error {
 		concrete, ok := drv.(*Driver)
 		if !ok {
 			return fmt.Errorf("this driver does not expose QMP")
@@ -988,7 +887,7 @@ func (d *Daemon) withQMP(what string, op func(*qmp.Conn) error) Response {
 // an HTTP click that went straight to QMP was not recorded at all - MEASURED: before this, a run's
 // journal held the walkthrough's 7 clicks and none of the operator's.
 func (d *Daemon) withDriver(what string, op func(*Driver) error) Response {
-	runErr := d.withMachine(func(drv run.Driver) error {
+	runErr := d.withMachine(func(drv MachineDriver) error {
 		concrete, ok := drv.(*Driver)
 		if !ok {
 			return fmt.Errorf("this driver cannot type")
@@ -1013,7 +912,7 @@ func (d *Daemon) withDriver(what string, op func(*Driver) error) Response {
 // machine access - same audit origin, same teardown wait - and hands the map back instead.
 func (d *Daemon) withDriverFacts(what string) (map[string]string, error) {
 	var facts map[string]string
-	runErr := d.withMachine(func(drv run.Driver) error {
+	runErr := d.withMachine(func(drv MachineDriver) error {
 		concrete, ok := drv.(*Driver)
 		if !ok {
 			return fmt.Errorf("this driver cannot report facts")
@@ -1042,7 +941,7 @@ func (d *Daemon) withDriverFacts(what string) (map[string]string, error) {
 // A CALLER THAT ARRIVES WHILE THE MACHINE IS BEING TORN DOWN WAITS, rather than being told there is no
 // machine while one is still writing its disk. `destroy` holds the slot until the teardown has
 // finished, so "the slot is empty" always means "the previous machine is completely gone".
-func (d *Daemon) withMachine(fn func(run.Driver) error) error {
+func (d *Daemon) withMachine(fn func(MachineDriver) error) error {
 	d.mu.Lock()
 	slot := d.machine
 	d.mu.Unlock()
@@ -1063,7 +962,7 @@ func (d *Daemon) interactiveConn() (*qmp.Conn, error) {
 	// THE DRIVER OWNS THE SINGLE QMP CONNECTION, and qemu serves one client per socket - so the
 	// interactive surface goes through it rather than opening a second.
 	var conn *qmp.Conn
-	err := d.withMachine(func(drv run.Driver) error {
+	err := d.withMachine(func(drv MachineDriver) error {
 		concrete, ok := drv.(*Driver)
 		if !ok {
 			return fmt.Errorf("this driver does not expose QMP")

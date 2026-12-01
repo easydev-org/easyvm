@@ -45,7 +45,6 @@ import (
 	"strings"
 
 	easyvmnet "github.com/easydev-org/easyvm/internal/net"
-	"github.com/easydev-org/easyvm/internal/run"
 )
 
 // SharePath is the URL prefix the shared directory is served under.
@@ -121,7 +120,7 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 	// is no machine in this daemon yet, or the directory could not be created (a permission problem,
 	// which `ShareDir` logs with the underlying error).
 	var dir string
-	if err := d.withMachine(func(dr run.Driver) error {
+	if err := d.withMachine(func(dr MachineDriver) error {
 		if sv, ok := dr.(interface{ ShareDir() string }); ok {
 			dir = sv.ShareDir()
 		}
@@ -168,7 +167,7 @@ func (d *Daemon) writeShareFile(w http.ResponseWriter, r *http.Request) {
 	// guest has to have something to fetch the moment it gets a network. So the one caller this
 	// endpoint was written for could never reach it.
 	//
-	// THE 503 WAS COPIED FROM THE READ PATH AND IS WRONG HERE. `ShareDir()` lives on the Driver, but
+	// THE 503 WAS COPIED FROM THE READ PATH AND IS WRONG HERE. `ShareDir()` lives on the MachineDriver, but
 	// its value is `defaultShareDir()` - `$HOME/shared`, a directory on the HOST that exists before
 	// and after any machine. Asking the machine for it was asking the wrong object: the directory a
 	// write should land in is the one the NEXT machine will serve, and that is the default.
@@ -176,7 +175,7 @@ func (d *Daemon) writeShareFile(w http.ResponseWriter, r *http.Request) {
 	// SO: if a machine is running, ask it (it may have been given a directory of its own). If none
 	// is, create the default - which is exactly the directory the next `launch` will serve from.
 	var dir string
-	machineErr := d.withMachine(func(dr run.Driver) error {
+	machineErr := d.withMachine(func(dr MachineDriver) error {
 		if sv, ok := dr.(interface{ ShareDir() string }); ok {
 			dir = sv.ShareDir()
 		}

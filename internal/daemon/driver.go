@@ -22,9 +22,6 @@ import (
 	easyvmnet "github.com/easydev-org/easyvm/internal/net"
 	"github.com/easydev-org/easyvm/internal/overlay"
 	"github.com/easydev-org/easyvm/internal/qmp"
-	"github.com/easydev-org/easyvm/internal/run"
-	"github.com/easydev-org/easyvm/internal/screen"
-	"github.com/easydev-org/easyvm/internal/walk"
 )
 
 const (
@@ -47,7 +44,7 @@ const (
 	vncDisplay = 0
 )
 
-// qemuDriver is the one implementation of run.Driver.
+// qemuDriver is the one implementation of MachineDriver.
 //
 // # THE SHAPE, AND WHY IT IS THIS SHAPE
 //
@@ -79,7 +76,6 @@ type Driver struct {
 	// daemon is the process that owns this driver. ONLY ONE THING IS ASKED OF IT: the QMP registry,
 	// because "one client per socket" is a fact about the process rather than about a machine.
 	daemon *Daemon
-	file   *walk.File
 	work   string
 	// guestOS is the family the machine was actually STARTED as, remembered at boot.
 	//
@@ -173,48 +169,19 @@ func (d *Driver) Facts() (map[string]string, error) {
 	return d.daemon.Facts()
 }
 
-func NewDriver(owner *Daemon, f *walk.File, work, bootDisk string, port int,
-	password string) (run.Driver, func(), error) {
-	if err := os.MkdirAll(work, 0o755); err != nil {
-		return nil, nil, err
-	}
-	// WHEN THE CALLER HAS NO PASSWORD, USE THE FILE'S OWN `password:`.
-	//
-	// THIS IS THE FIX FOR THE FAILURE THAT LOOKED LIKE A BROKEN NETWORK. `password admin1` in a
-	// walk is a TEMPLATE VARIABLE (it feeds `{{ password }}`), not a field `walk.File` carries - so a
-	// caller that passed no `--password` left the driver with an empty one, and every probe and
-	// `ssh:` step answered "unable to authenticate ... no supported methods remain" on a guest whose
-	// sshd was active and reachable. MEASURED (run 45915469545 closed it; reproduced in the pod with
-	// the engine's own client): the same guest accepted `admin1` and refused `admin`.
-	//
-	// The resolved variable is exactly what `{{ password }}` becomes, so a file that prints it during
-	// its install and a driver that dials with it can no longer disagree. A caller's `--password` still
-	// wins, which is what makes an image with a different account usable.
-	password = sshPassword(password, f)
-	user := ""
-	if f != nil {
-		user = f.SSHUser
-	}
-	var key []byte
-	if f != nil {
-		key = mustKeyFile(f.SSHKeyPath)
-	}
-	return newDriverCore(owner, f, work, bootDisk, port, user, password, key)
-}
 
 // newDriverCore builds a driver from facts rather than from a walkthrough file.
 //
 // IT IS SPLIT OUT FOR `launch`, WHICH HAS NO FILE. A walkthrough used to be the only thing that knew
 // the guest's account (`ssh_user:`) and its key; `launch` takes those from the caller instead, and
 // passing a synthetic File would be a second place those two facts live.
-func newDriverCore(owner *Daemon, f *walk.File, work, bootDisk string, port int,
-	user, password string, key []byte) (run.Driver, func(), error) {
+func newDriverCore(owner *Daemon, work, bootDisk string, port int,
+	user, password string, key []byte) (MachineDriver, func(), error) {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		return nil, nil, err
 	}
 	d := &Driver{
 		daemon: owner,
-		file:   f,
 		work:   work,
 		port:   port,
 		pass:   password,
@@ -319,7 +286,7 @@ func (d *Driver) Log(msg string) { fmt.Println(msg) }
 //
 // A CALLER THAT NEEDED A FRESH FRAME USES FrameAt. This one is "the newest" and is what a reader
 // looks at when it does not care when the frame was taken - the browser page, a recording tick.
-func (d *Driver) Frame() (run.Frame, error) {
+func (d *Driver) Frame() (Frame, error) {
 	started := time.Now()
 	f, err := d.frame()
 	var ok *bool
@@ -331,7 +298,7 @@ func (d *Driver) Frame() (run.Frame, error) {
 }
 
 // frame is `Frame` without the audit, so a re-entrant call cannot record twice.
-func (d *Driver) frame() (run.Frame, error) {
+func (d *Driver) frame() (Frame, error) {
 	cache := d.frameCache()
 	if cache == nil {
 		return nil, fmt.Errorf("this machine has no frame cache")
@@ -410,7 +377,7 @@ type frame struct {
 
 func (f frame) Path() string     { return f.path }
 func (f frame) Size() (int, int) { return f.w, f.h }
-func (f frame) Words() []string  { return nil } // no OCR in this build; see the note in run.Driver
+func (f frame) Words() []string  { return nil } // no OCR in this build; see the note in MachineDriver
 
 // Click presses and releases at a point.
 //
@@ -698,7 +665,7 @@ func (d *Driver) dropGuest() {
 
 // --- the machine ----------------------------------------------------------------------
 
-func (d *Driver) Machine() run.Machine { return machineControl{d} }
+func (d *Driver) Machine() Machine { return machineControl{d} }
 
 // SetDisk is how a `disk:` step tells boot: what to start.
 func (d *Driver) SetDisk(path string) {
@@ -757,7 +724,7 @@ func (d *Driver) releaseDiffLocked() error {
 }
 
 // Start launches qemu with the ONE command line every family shares.
-func (m machineControl) Boot(spec run.BootSpec) error {
+func (m machineControl) Boot(spec BootSpec) error {
 	d := m.d
 
 	// THE LOCK IS FOR FIELDS, NOT FOR THE BOOT. IT DOES NOT SURVIVE THIS BLOCK.
@@ -988,7 +955,7 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 	//
 	// `/api/state` PROMISES THAT `<work>/console.log` HOLDS THE GUEST'S SERIAL OUTPUT - it reports
 	// its byte count and how long it has been idle, which is how a caller tells a boot in progress
-	// from a boot that stalled. `run.ConsolePath` is where that filename lives. So the daemon owns
+	// from a boot that stalled. `ConsolePath` is where that filename lives. So the daemon owns
 	// it, and a caller's vector cannot remove the channel the daemon itself advertises.
 	//
 	// MEASURED, and it cost a leg: with `-serial` left to the caller, a `launch` whose vector named
@@ -1004,13 +971,13 @@ func (m machineControl) Boot(spec run.BootSpec) error {
 	if boot.Verbatim {
 		args = append([]string(nil), boot.Args...)
 		if !hasSerial(args) {
-			args = append(args, "-serial", "file:"+run.ConsolePath(d.work))
+			args = append(args, "-serial", "file:"+ConsolePath(d.work))
 		}
 	} else {
 		args = append(args,
 			"-machine", boot.Machine,
 			"-display", "none",
-			"-serial", "file:"+run.ConsolePath(d.work),
+			"-serial", "file:"+ConsolePath(d.work),
 		)
 		args = append(args, boot.Args...)
 	}
@@ -1750,9 +1717,6 @@ func copyFile(from, dest string) error {
 	return err
 }
 
-// screenUnused keeps the screen import honest while the frame reader has no OCR: the desktop step
-// calls screen.Load directly, and this reference documents that the package is reached from here.
-var _ = screen.MinBrightnessDrop
 
 // --- snapshots ---------------------------------------------------------------------
 //
@@ -1963,21 +1927,3 @@ func ovmfVarsTemplate(d *Driver) string {
 	return "/usr/share/OVMF/OVMF_VARS_4M.fd"
 }
 
-// sshPassword is the value the ssh client and every `ssh:` step dial with.
-//
-// A CALLER'S PASSWORD WINS; THE FILE'S OWN `password:` IS THE FALLBACK. `password admin1` in a walk
-// is a template variable, not a walk.File field, so a stage that passes no `--password` would
-// otherwise dial with an empty one - and an empty password against a disk whose account is `admin1`
-// is the failure this whole investigation chased: "unable to authenticate ... no supported methods
-// remain" on a guest whose sshd was up, listening and reachable.
-func sshPassword(fromCaller string, f *walk.File) string {
-	if fromCaller != "" {
-		return fromCaller
-	}
-	if f != nil {
-		if v, ok := f.Vars["password"].(string); ok {
-			return v
-		}
-	}
-	return ""
-}
