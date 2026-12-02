@@ -111,7 +111,11 @@ jobs:
       # NET_RAW IS FOR THE DIAGNOSIS, NOT THE PRODUCT: tcpdump and raw ICMP need it. The engine's
       # own network path (tap, bridge, iptables) needs NET_ADMIN, and THAT lives on the service,
       # which is where qemu runs.
-      options: --cap-add NET_RAW
+      # /dev/kvm IS FOR `virt-customize`, NOT FOR THE STEPS. The `disk-config` step below installs a
+      # boot oneshot into the pulled disk with libguestfs, whose tiny appliance runs faster on KVM;
+      # without the device it still works over TCG, only slower. The DISK'S OWN guest is launched by
+      # the daemon service, which has its own /dev/kvm.
+      options: --cap-add NET_RAW --device /dev/kvm
     services:
       daemon:
         # THE ENGINE'S IMAGE, WHOSE CMD IS `serve --work /work --http :8080`. A `services:` container
@@ -321,6 +325,58 @@ jobs:
                 "172.30.0.1" \
                 "${{ matrix.seed_password || inputs.seed_password || 'vmpass' }}"
             qemu-img info "$disk" | grep -E 'virtual size|disk size|file format'
+
+      - name: install the boot oneshot that runs the bootstrap (no console, no tty)
+        # THE WHOLE CONFIGURE PATH WITHOUT A CONSOLE. Instead of the walkthrough booting the disk,
+        # logging in at the greeter, opening a terminal and typing the seeder (OCR, keystrokes, lost
+        # characters - the fragile path this repository spent days on), the DISK carries a systemd or
+        # OpenRC oneshot that fetches `<leg>-bootstrap.sh` from the daemon's share and runs it as root
+        # AT BOOT. The walkthrough then only boots the disk, waits for the marker over ssh, and proves.
+        #
+        # `tools/disk-config.py` (libguestfs `virt-customize`) MOUNTS the disk in a tiny appliance and
+        # writes ONLY that oneshot - in place, zero expansion, any filesystem the appliance kernel
+        # mounts (ext4/btrfs/xfs). MEASURED on the real ubuntu disk: 9.6 GiB in, 9.6 GiB out.
+        #
+        # IT NEEDS `matrix.bootstrap`: the share path of this leg's bootstrap.sh. A leg without it
+        # (the desktop/click paths, which still exist) skips this step entirely.
+        if: matrix.bootstrap != '' && matrix.bootstrap != 'false'
+        uses: easydev-org/easyactions/log-stream@main
+        with:
+          token: ${{ github.token }}
+          name: ${{ matrix.name }}-diskconfig
+          interval: "10"
+          max_bytes: "60000"
+          command: |
+            set -eu
+            disk="$WORK/disk.raw"
+            [ -f "$disk" ] || disk="$WORK/disk.qcow2"
+            [ -f "$disk" ] || { echo "::error::no disk at $WORK/disk.raw or disk.qcow2"; exit 1; }
+            script="$WORK/tools/disk-config.py"
+            [ -f "$script" ] || { echo "::error::this repository has no tools/disk-config.py"; exit 1; }
+            # = THE BOOTSTRAP IS SERVED FROM THE DAEMON'S OWN SHARE, AND THE GUEST REACHES IT AT
+            # 172.30.0.1. THE URL IS THE ONE THE ONESHOT WILL `curl` AT BOOT - it is written into the
+            # unit now and fetched later, from the guest, so it MUST be the bridge address, not the
+            # `daemon:8080` name (which only resolves inside this job's network).
+            url="http://172.30.0.1:8080/shared/${{ matrix.bootstrap }}"
+            echo "=== installing the boot oneshot -> $url"
+            # = THE BOOTSTRAP MUST BE IN THE DAEMON'S SHARE BEFORE THE GUEST BOOTS =========
+            # The oneshot fetches `$url` from the GUEST, over the bridge at 172.30.0.1. That file has to
+            # exist in the daemon's share, which the daemon serves from `~/shared`. The repository
+            # carries it as `<leg>/bootstrap.sh`; POST it to `/shared/<leg>-bootstrap.sh` NOW so it is
+            # already there when the boot oneshot curls it. `daemon:8080` is this job's name for it.
+            boot_file="$WORK/${{ matrix.bootstrap_src }}"
+            [ -f "$boot_file" ] || { echo "::error::no bootstrap at $boot_file"; exit 1; }
+            python3 - "$boot_file" "${{ matrix.bootstrap }}" <<'PY'
+            import sys, urllib.request
+            src, name = sys.argv[1], sys.argv[2]
+            body = open(src, "rb").read()
+            req = urllib.request.Request("http://daemon:8080/shared/" + name, data=body, method="POST",
+                                         headers={"Content-Type": "application/octet-stream"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                print("  published %s (%d bytes) -> share:%s : %s" % (src, len(body), name, r.status))
+            PY
+            PYTHONUNBUFFERED=1 python3 "$script" "$disk" --bootstrap-url "$url" --sparsify
+            echo "=== the oneshot is in the disk (disk-config exits non-zero if it could not write it)"
 
       - name: run the walkthrough
         # THE SCRIPT IS THE STAGE, AND IT IS STREAMED, because it is the step that runs for up to
