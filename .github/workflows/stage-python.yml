@@ -375,6 +375,29 @@ jobs:
             with urllib.request.urlopen(req, timeout=60) as r:
                 print("  published %s (%d bytes) -> share:%s : %s" % (src, len(body), name, r.status))
             PY
+            # = OPTIONAL SECOND FILE: a COMPLETE configuration.nix, SUBSTITUTED AND PUBLISHED ======
+            # Some legs (nixos) cannot be configured by hand-splicing their config file - a duplicate
+            # `networking.hostName` is a hard nix error. For those, the repository carries a COMPLETE
+            # replacement `<leg>/easyvm-configuration.nix`; it is published to the share (with the leg's
+            # host and the bridge resolver substituted) so the guest downloads it and copies it over
+            # /etc/nixos/configuration.nix. The file is NOT hand-built in the shell - it is a real file.
+            if [ -n "${{ matrix.configuration }}" ]; then
+              cfg_src="$WORK/${{ matrix.configuration_src }}"
+              [ -f "$cfg_src" ] || { echo "::error::no configuration at $cfg_src"; exit 1; }
+              python3 - "$cfg_src" "${{ matrix.configuration }}" \
+                        "${{ matrix.config_hostname || format('easyvm-{0}', matrix.name) }}" <<'PY'
+            import sys, urllib.request
+            src, name, host = sys.argv[1], sys.argv[2], sys.argv[3]
+            body = open(src, "rb").read().decode()
+            body = body.replace("__TARGET_HOST__", host).replace("__BRIDGE_DNS__", "172.30.0.1")
+            data = body.encode()
+            req = urllib.request.Request("http://daemon:8080/shared/" + name, data=data,
+                                         method="POST",
+                                         headers={"Content-Type": "application/octet-stream"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                print("  published %s (%d bytes) -> share:%s : %s" % (src, len(data), name, r.status))
+            PY
+            fi
             PYTHONUNBUFFERED=1 python3 "$script" "$disk" --bootstrap-url "$url" --sparsify
             echo "=== the oneshot is in the disk (disk-config exits non-zero if it could not write it)"
 
