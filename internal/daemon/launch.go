@@ -107,6 +107,7 @@ func (d *Daemon) launch(req Request) Response {
 		Verbatim:  true,
 		NoOverlay: !overlay,
 		Dir:       d.work,
+		OS:        req.OS,
 	}
 	if err := concrete.Machine().Boot(spec); err != nil {
 		closeDriver()
@@ -317,13 +318,21 @@ func (d *Daemon) qgaOne(req Request) Response {
 		// A walkthrough that wants to configure a disk needs compound commands (fetch a script, run
 		// it, check a file), and splitting on whitespace makes every one of them impossible.
 		//
-		// SO THE COMMAND IS RUN THE WAY A PERSON MEANS IT: `sh -c <the rest of the line>`. The guest's
-		// own shell does the parsing, quoting included, and the exit status is the shell's.
+		// SO THE COMMAND IS RUN THE WAY A PERSON MEANS IT, through the GUEST'S OWN SHELL. WHICH SHELL
+		// DEPENDS ON THE GUEST, and assuming one was the defect: a Windows guest has no `/bin/sh`,
+		// so every `qga exec` against a Windows disk failed before it ran anything. The guest family
+		// arrives on `launch` as `os` and is remembered, so the wrapper is chosen once, here.
 		line := strings.TrimSpace(strings.TrimPrefix(req.Text, "exec"))
 		if line == "" {
 			return Response{OK: false, Error: "`qga exec` needs a command line"}
 		}
-		code, out, err := qgaExec(sock, []string{"sh", "-c", line}, 120*time.Second)
+		// WINDOWS IS `cmd.exe /c`, EVERYTHING ELSE IS `sh -c`. A guest whose family was never set
+		// keeps `sh -c`, which is what every Linux/macOS/BSD leg already relies on.
+		argv := []string{"sh", "-c", line}
+		if slot, _ := d.slot(); driverOS(slot.driver) == "windows" {
+			argv = []string{"cmd.exe", "/c", line}
+		}
+		code, out, err := qgaExec(sock, argv, 120*time.Second)
 		if err != nil {
 			return Response{OK: false, Error: fmt.Sprintf("qga exec: %v", err)}
 		}

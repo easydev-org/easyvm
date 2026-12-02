@@ -196,6 +196,15 @@ type Request struct {
 	// eight of the nine distributions.
 	Disk string   `json:"disk,omitempty"`
 	Args []string `json:"args,omitempty"`
+	// OS is the guest family - windows, linux, macos, bsd or android - and it is what makes `qga
+	// exec` mean the right thing. A Windows guest has no `sh`; the agent's own `guest-exec` takes a
+	// path and an argv, and "run this shell line" is `cmd.exe /c` there and `sh -c` everywhere else.
+	// MEASURED need: the Windows smoke answered every shell line with
+	//
+	//	'cmd.exe' is not recognized ... /bin/sh: not found
+	//
+	// because the daemon wrapped it in `sh -c` whatever the guest was.
+	OS string `json:"os,omitempty"`
 	// Overlay puts a throwaway qcow2 diff in front of Disk. Absent means yes: a write straight to a
 	// published disk cannot be undone.
 	Overlay *bool `json:"overlay,omitempty"`
