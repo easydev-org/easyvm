@@ -5,30 +5,40 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: vgem + screendump via python over HMP for both GL devices
+      - name: vgem + QMP screendump format=png (what the daemon uses) for both GL devices
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
           probe() {
             dev="$1"
-            echo "===== device: $dev ====="
+            echo "===== device: $dev (QMP png) ====="
             docker run --rm --device /dev/kvm --device /dev/dri \
               --entrypoint python3 ghcr.io/easydev-org/easyvm:36e0f5c -c "
-          import socket, subprocess, time, os, sys
+          import socket, subprocess, time, os, json
           dev='$dev'
-          p=subprocess.Popen(['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512','-display','egl-headless','-device',dev,'-serial','none','-monitor','unix:/tmp/mon.sock,server=on,wait=off'], stderr=open('/tmp/q.err','w'))
+          p=subprocess.Popen(['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512','-display','egl-headless','-device',dev,'-serial','none','-qmp','unix:/tmp/qmp.sock,server=on,wait=off'], stderr=open('/tmp/q.err','w'))
           time.sleep(4)
-          try:
-              s=socket.socket(socket.AF_UNIX); s.connect('/tmp/mon.sock'); s.settimeout(5)
-              s.sendall(b'screendump /tmp/shot.ppm\n'); time.sleep(2)
-              print('monitor reply:', s.recv(4096)[:120])
-          except Exception as e:
-              print('monitor error:', e)
+          s=socket.socket(socket.AF_UNIX); s.connect('/tmp/qmp.sock'); s.settimeout(6)
+          def rd():
+              d=b''
+              while b'\n' in d or b'\r\n' in d: break
+              try:
+                  while True:
+                      c=s.recv(65536)
+                      if not c: break
+                      d+=c
+                      if b'\n' in d: break
+              except: pass
+              return d
+          s.recv(65536)  # greeting
+          s.sendall(b'{\"execute\":\"qmp_capabilities\"}\n'); rd()
+          cmd=json.dumps({'execute':'screendump','arguments':{'filename':'/tmp/f.png','format':'png'}})+'\n'
+          s.sendall(cmd.encode()); time.sleep(3)
+          try: print('qmp reply:', rd()[:200])
+          except Exception as e: print('qmp err', e)
           p.terminate()
-          if os.path.exists('/tmp/shot.ppm'):
-              print('SCREENDUMP OK size', os.path.getsize('/tmp/shot.ppm'), open('/tmp/shot.ppm','rb').read(15))
-          else:
-              print('SCREENDUMP NO FILE; qemu stderr:', open('/tmp/q.err').read()[-300:])
+          if os.path.exists('/tmp/f.png'): print('QMP PNG OK size', os.path.getsize('/tmp/f.png'))
+          else: print('QMP PNG NO FILE; stderr:', open('/tmp/q.err').read()[-400:])
               "
           }
           probe virtio-gpu-gl
