@@ -517,6 +517,8 @@ func (d *Daemon) handle(req Request) Response {
 		return d.qgaOne(req)
 	case protocol.CommandADB:
 		return d.adbOne(req)
+	case protocol.CommandAgent:
+		return d.agentOne(req)
 	case protocol.CommandStartRecording:
 		return d.startRecording(req)
 	case protocol.CommandStopRecording:

@@ -214,6 +214,17 @@ type Request struct {
 	// SSH is WHO TO LOG IN AS, sent on every `ssh` call. See SSHCredentials for why it is not kept.
 	SSH *SSHCredentials `json:"ssh,omitempty"`
 
+	// AgentPath and AgentBody are the `agent` command's request: a path with an optional query, and
+	// a JSON body to POST. Absent body means GET. The token, when the guest has one, rides in the
+	// body's caller side - this proxy adds nothing except the address, because the guest's agent is
+	// on a 127.0.0.1-equivalent segment only the daemon can reach.
+	AgentPath string `json:"agent_path,omitempty"`
+	AgentBody string `json:"agent_body,omitempty"`
+	// AgentToken is forwarded as `X-Agent-Token`. THE CALLER'S, NOT THE DAEMON'S: a guest started
+	// with `-token` refuses a request without the header, and the daemon keeps no secret for the
+	// same reason `ssh` takes its password on every call.
+	AgentToken string `json:"agent_token,omitempty"`
+
 	// Path and FPS are the recording's: where the mp4 goes and how often a frame is taken.
 	Path string `json:"path,omitempty"`
 	FPS  int    `json:"fps,omitempty"`
@@ -383,6 +394,19 @@ const (
 	// all. It is stateless like `ssh`: every call dials, runs, and closes, because a daemon that
 	// kept an adb session would be a daemon holding a socket to a guest that may have rebooted.
 	CommandADB = "adb"
+
+	// CommandAgent runs ONE request against the easyvm-agent inside a guest.
+	//
+	//	agent  text, agent_path?, agent_body?, timeout_sec?
+	//	       text        the path, with an optional query: "/healthz", "/exec"
+	//	       agent_body  the JSON body, posted when present, else GET
+	//	       -> output (the response body), status (the HTTP status)
+	//
+	// IT IS A PROXY AND NOTHING MORE. easyvm-agent is one small static HTTP server that Windows,
+	// Linux, the BSDs and macOS all run identically, with `/healthz`, `/exec`, `/files`, `/file`
+	// and `/shutdown`. A guest that ships it needs no sshd, no account and no qemu-guest-agent -
+	// which is exactly what a Windows disk had none of, and why `qga` could never reach it.
+	CommandAgent = "agent"
 )
 
 // SSHCredentials is WHO TO LOG IN AS, AND IT IS SENT ON EVERY CALL RATHER THAN REMEMBERED.
