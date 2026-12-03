@@ -5,33 +5,39 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: isolate HMP-vs-QMP and ppm-vs-png on the SAME qemu
+      - name: vgem + does VNC (plain vs gl=on) read a frame from a GL guest?
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          docker run --rm --device /dev/kvm --device /dev/dri \
-            --entrypoint python3 ghcr.io/easydev-org/easyvm:36e0f5c -c "
-          import socket, subprocess, time, os, json
-          p=subprocess.Popen(['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512','-display','egl-headless','-device','virtio-gpu-gl','-serial','none','-qmp','unix:/tmp/qmp.sock,server=on,wait=off','-monitor','unix:/tmp/hmp.sock,server=on,wait=off'], stderr=open('/tmp/q.err','w'))
+          probe() {
+            label="$1"; shift
+            echo "===== $label ====="
+            docker run --rm --device /dev/kvm --device /dev/dri \
+              --entrypoint python3 ghcr.io/easydev-org/easyvm:36e0f5c -c "
+          import socket, subprocess, time, os
+          args=['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512','-display','egl-headless','-device','virtio-gpu-gl','-serial','none','-qmp','unix:/tmp/qmp.sock,server=on,wait=off'] + '$*'.split()
+          p=subprocess.Popen(args, stderr=open('/tmp/q.err','w'))
           time.sleep(4)
-          def qmp(cmds):
-              s=socket.socket(socket.AF_UNIX); s.connect('/tmp/qmp.sock'); s.settimeout(6)
-              s.recv(65536); s.sendall(b'{\"execute\":\"qmp_capabilities\"}\n')
-              time.sleep(0.3); s.recv(65536)
-              out=[]
-              for c in cmds:
-                  s.sendall((json.dumps(c)+'\n').encode()); time.sleep(2.5)
-                  try: out.append(s.recv(65536)[:150])
-                  except Exception as e: out.append(str(e).encode())
-              return out
-          def hmp(cmd):
-              s=socket.socket(socket.AF_UNIX); s.connect('/tmp/hmp.sock'); s.settimeout(6)
-              s.recv(65536); s.sendall((cmd+'\n').encode()); time.sleep(2.5)
-              try: return s.recv(65536)[:150]
-              except Exception as e: return str(e).encode()
-          print('=== HMP screendump /tmp/h.ppm (default) ==='); print(hmp('screendump /tmp/h.ppm')); print('file:', os.path.getsize('/tmp/h.ppm') if os.path.exists('/tmp/h.ppm') else 'NONE')
-          r=qmp([{'execute':'screendump','arguments':{'filename':'/tmp/q_ppm.ppm','format':'ppm'}}]); print('=== QMP format=ppm ==='); print(r); print('file:', os.path.getsize('/tmp/q_ppm.ppm') if os.path.exists('/tmp/q_ppm.ppm') else 'NONE')
-          r=qmp([{'execute':'screendump','arguments':{'filename':'/tmp/q_png.png','format':'png'}}]); print('=== QMP format=png ==='); print(r); print('file:', os.path.getsize('/tmp/q_png.png') if os.path.exists('/tmp/q_png.png') else 'NONE')
+          # ask QMP for a screendump (this reads the SAME surface VNC serves)
+          s=socket.socket(socket.AF_UNIX); s.connect('/tmp/qmp.sock'); s.settimeout(6); s.recv(65536)
+          s.sendall(b'{\"execute\":\"qmp_capabilities\"}\n'); time.sleep(0.3); s.recv(65536)
+          s.sendall(b'{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"/tmp/f.png\",\"format\":\"png\"}}\n'); time.sleep(2.5)
+          try: print('qmp:', s.recv(65536)[:180])
+          except Exception as e: print('qmp err', e)
+          # ALSO try connecting to the VNC port and reading the framebuffer size/name
+          import re
+          m=re.search(r'-vnc\s+(\S+)', '$*')
+          if m:
+              hostport=m.group(1).split(':',1)[-1]
+              port=5900+int(hostport)
+              try:
+                  v=socket.socket(); v.connect(('127.0.0.1',port)); v.settimeout(4)
+                  banner=v.recv(12); print('VNC banner:', banner)
+              except Exception as e: print('VNC connect err', e)
           p.terminate()
-          "
+          print('screendump file:', os.path.getsize('/tmp/f.png') if os.path.exists('/tmp/f.png') else 'NONE')
+              "
+          }
+          probe "plain -vnc :0"        -vnc 127.0.0.1:0
+          probe "egl -vnc :1,gl=on"    -vnc 127.0.0.1:1,gl=on
           echo "===== done ====="
