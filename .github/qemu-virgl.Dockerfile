@@ -130,8 +130,17 @@ COPY --from=virgl /virgl-root/usr/lib/x86_64-linux-gnu/ /opt/qemu-virgl/lib/
 # bundled libs on LD_LIBRARY_PATH. Nothing here is a full rootfs - it is qemu as a relocatable set.
 RUN set -eux; \
     ls -l /opt/qemu-virgl/bin/qemu-system-x86_64 /opt/qemu-virgl/bin/qemu-img; \
-    /opt/qemu-virgl/bin/qemu-system-x86_64 -device help 2>&1 | grep -iE "virtio-(vga|gpu)-gl"; \
-    /opt/qemu-virgl/bin/qemu-system-x86_64 -cpu help 2>&1 | grep -q Skylake-Client-v4
+    # THE BUNDLED LIBS MUST BE FOUND OR qemu CANNOT EVEN RUN ITS `-device help`, and the virtio-gpu-gl
+    # devices are only registered when GL is present. ldconfig + LD_LIBRARY_PATH here, exactly as the
+    # runtime image will set them. MEASURED: without this the self-check failed though the .o objects
+    # (virtio-gpu-gl.c, virtio-vga-gl.c) had all compiled.
+    echo "/opt/qemu-virgl/lib" > /etc/ld.so.conf.d/q.conf; \
+    echo "/opt/qemu-virgl/lib/x86_64-linux-gnu" >> /etc/ld.so.conf.d/q.conf; \
+    ldconfig; \
+    export LD_LIBRARY_PATH=/opt/qemu-virgl/lib:/opt/qemu-virgl/lib/x86_64-linux-gnu; \
+    echo "=== ldd ==="; ldd /opt/qemu-virgl/bin/qemu-system-x86_64 | grep -iE "virgl|not found" || true; \
+    echo "=== devices with gl ==="; /opt/qemu-virgl/bin/qemu-system-x86_64 -device help 2>&1 | grep -iE "virtio-(vga|gpu)-gl" || { echo "NO gl devices"; exit 1; }; \
+    /opt/qemu-virgl/bin/qemu-system-x86_64 -cpu help 2>&1 | grep -q Skylake-Client-v4 || { echo "no skylake cpu"; exit 1; }
 
 # A marker so a `docker inspect` or a log line can say which qemu this is.
 LABEL org.opencontainers.image.title="easyvm-qemu-virgl" \
