@@ -1,27 +1,20 @@
 name: qemu-gl-probe
-on:
-  workflow_dispatch:
+on: workflow_dispatch
 jobs:
   probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: host kernel: try vgem / vkms software DRM; show qemu variants
+      - name: software DRM on the runner
         run: |
-          set +e
-          echo "=== host /dev/dri (runner, NOT container) ==="; ls -la /dev/dri 2>&1 || echo "no /dev/dri"
-          sudo modprobe vgem 2>&1 && echo "vgem loaded" || echo "vgem unavailable"
-          sudo modprobe vkms 2>&1 && echo "vkms loaded" || echo "vkms unavailable"
-          ls -la /dev/dri 2>&1
-          echo "=== renderD? ==="; ls /dev/dri/renderD* 2>&1 || echo "still no renderD"
-      - name: qemu variants inside the virgl image, with the host /dev/dri bind-mounted if present
+          echo "=== /dev/dri before ==="; ls -la /dev/dri || echo none
+          sudo modprobe vgem || echo "vgem no"
+          sudo modprobe vkms || echo "vkms no"
+          echo "=== /dev/dri after ==="; ls -la /dev/dri || echo none
+          echo "=== renderD ==="; ls /dev/dri/renderD* || echo "no renderD"
+      - name: qemu egl-headless in the image (host /dev/dri if any)
         run: |
-          set +e
-          for v in "-display none" "-display egl-headless" "-display egl-headless,rendernode=/dev/dri/renderD128"; do
-            echo "===== qemu $v ====="
-            docker run --rm --device /dev/kvm $( [ -e /dev/dri ] && echo --device /dev/dri ) \
-              ghcr.io/easydev-org/easyvm:36e0f5c \
-              qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-              $v -device virtio-gpu-gl,xres=1024,yres=768 -nodefaults -S 2>&1 | head -8
-            echo "rc=$?"
-          done
+          if [ -e /dev/dri ]; then DEV="--device /dev/dri"; else DEV=""; fi
+          docker run --rm --device /dev/kvm $DEV ghcr.io/easydev-org/easyvm:36e0f5c \
+            qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+            -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | head -10 || true
