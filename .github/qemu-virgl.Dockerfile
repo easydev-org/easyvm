@@ -118,8 +118,17 @@ RUN set -eux; \
 # are bundled into /opt/qemu-virgl/lib and put on LD_LIBRARY_PATH by the runtime image.
 FROM debian:trixie-slim AS toolchain
 
+# THE RUNTIME LIBRARIES qemu LINKS, so the self-check can actually LOAD qemu and register its GL
+# devices. MEASURED: without these, `ldd` showed libaio/liburing/libssh/libepoxy/libdrm/libgbm "not
+# found", qemu failed to start, and `-device help` printed nothing - so virtio-gpu-gl looked absent
+# though it was compiled in. THE RUNTIME IMAGE must have these too (it is the same debian:trixie-slim
+# base plus its own apt), and the Containerfile installs them there.
 RUN set -eux; apt-get update; \
-    apt-get -y --no-install-recommends install ca-certificates; \
+    apt-get -y --no-install-recommends install \
+        ca-certificates \
+        libaio1t64 liburing2 libssh-4 libepoxy0 libdrm2 libgbm1 \
+        libglib2.0-0t64 libpixman-1-0 libzstd1 libseccomp2 libslirp0 libcapstone5 \
+        libgnutls30t64 libp11-kit0 libtasn1-6 libjpeg62-turbo libpng16-16t64; \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=qemu /qemu-root/usr/ /opt/qemu-virgl/
