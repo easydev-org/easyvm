@@ -5,17 +5,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: HOST-level vkms vs vgem: which creates /dev/dri/renderD*
+      - name: host vkms vs vgem renderD
         run: |
-          echo "kernel: $(uname -r)"
-          echo "=== clean /dev/dri ==="; ls /dev/dri/ 2>&1 || echo none
-          echo "===== modprobe vkms (host) ====="
-          sudo modprobe vkms && echo "vkms loaded"
-          echo "dri:"; ls -l /dev/dri/ 2>&1
-          echo "renderD: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
-          sudo modprobe -r vkms 2>/dev/null; sleep 1
-          echo "===== modprobe vgem (host) ====="
-          sudo modprobe vgem && echo "vgem loaded"
-          echo "dri:"; ls -l /dev/dri/ 2>&1
-          echo "renderD: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
-          echo "===== done ====="
+          echo "kernel $(uname -r)"
+          echo "=== vkms ==="
+          sudo modprobe vkms || echo "vkms fail"
+          ls -l /dev/dri/
+          sudo modprobe -r vkms || true
+          echo "=== vgem ==="
+          sudo modprobe vgem || echo "vgem fail"
+          ls -l /dev/dri/
