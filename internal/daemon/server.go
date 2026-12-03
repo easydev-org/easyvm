@@ -452,11 +452,10 @@ func (d *Daemon) Serve(opts ServeOptions) error {
 	}
 	defer lock.Release()
 
-	// THE PROBES RUN BESIDE THE DAEMON, NOT INSIDE A REQUEST. See probe.go for the measurement: a
-	// snapshot that asked them made every `/api/state` slower than the poller's own timeout.
-	probesStop := make(chan struct{})
-	defer close(probesStop)
-	go d.runProbes(probesStop)
+	// THE PROBE TICKER IS GONE. The facts (`ssh_ready`, `qga_ready`) are measured ON DEMAND when
+	// `/api/state` is read (see withMeasuredFacts / measureProbes), so a daemon runs no background
+	// probe goroutine and no timer when nothing polls it. This is part of making one daemon per VM
+	// cheap: the only standing cost is the HTTP listener and the reverse-agent accept loop.
 
 	// SIGTERM STOPS THE MACHINE AND THE DAEMON, in that order, so a container stop does not leave
 	// qemu behind holding /dev/kvm.
@@ -737,6 +736,10 @@ func (d *Daemon) snapshot() State {
 // EACH ONE IS CHEAP AND BOUNDED. Nothing here waits: `wait_until:` polls this snapshot, so a
 // measurement that blocked would make the wait unable to see its own condition.
 func (d *Daemon) withMeasuredFacts(st State) State {
+	// MEASURE ON DEMAND, not from a ticker. `measureProbes` re-runs only if the last answer is stale
+	// (probeFreshFor), so a fast poller reuses the answer and a slow `wait_until: ssh` always gets a
+	// fresh one - and a daemon nobody polls runs no probe goroutine at all.
+	d.measureProbes()
 	// THE PROBED FACTS ARE REPORTED WHATEVER THE MACHINE'S STATE IS. They are the last observation,
 	// and `probeOnce` CLEARS them the moment there is no machine - so a stopped guest shows nil
 	// rather than the previous one's success, which is what keeps `wait_until: ssh` honest.

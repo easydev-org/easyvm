@@ -19,7 +19,6 @@ package daemon
 import (
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,11 +27,10 @@ import (
 	"github.com/easydev-org/easyvm/internal/guest"
 )
 
-// probeInterval is how often the two probes are asked.
-//
-// TEN SECONDS IS THE POLLER'S OWN CADENCE (`log-stream`), so a person watching sees at most one stale
-// answer, and the guest is asked a question no more often than a page refresh would ask it.
-const probeInterval = 10 * time.Second
+// THE PROBE TICKER IS GONE. It ran a 10-second goroutine for the whole life of every daemon, whether
+// or not anybody was watching - and with one daemon per VM that is a 10-second timer per VM for a
+// number that only a poller reads. The probes are measured ON DEMAND now (measureProbes, called from
+// withMeasuredFacts), cached for probeFreshFor. A daemon nobody asks about runs no probe at all.
 
 // probeState is the last answer from each probe, and when it was taken.
 type probeState struct {
@@ -41,6 +39,19 @@ type probeState struct {
 	sshAns        *bool
 	qgaAns        *bool
 	hostDiagCount int
+}
+
+// probeFreshFor is how long an on-demand probe answer is reused before it is re-measured. It exists
+// because the ticker is gone: probes are now measured WHEN A CALLER ASKS (`withMeasuredFacts`), and a
+// dashboard that polls `/api/state` a few times a second must not open an ssh handshake each time.
+// Two seconds is far shorter than any `wait_until` step and far longer than a poll interval.
+const probeFreshFor = 2 * time.Second
+
+// fresh reports whether the last answer is recent enough to reuse.
+func (p *probeState) fresh() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.at.IsZero() && time.Since(p.at) < probeFreshFor
 }
 
 func (p *probeState) set(ssh, qga *bool) {
@@ -146,19 +157,14 @@ func (d *Daemon) probeOnce() {
 	}
 
 	qgaUp := false
-	// THE REVERSE AGENT FIRST: under NAT-only the guest dials the daemon at boot, and that accepted
-	// connection is the standard channel. A live connection there means the agent is up.
-	if slot, phase := d.slot(); slot != nil && phase == slotRunning && slot.reverse != nil {
+	// THE AGENT IS THE REVERSE CONNECTION under NAT-only: the guest dials the daemon at boot, and a
+	// live connection there means the agent is up. There is NO QGA FALLBACK any more - the pipeline
+	// standardises on easyvm-agent, and a second transport kept alive "just in case" is a second thing
+	// to configure, secure and debug. A guest still running qemu-guest-agent shows qga_ready=false,
+	// which is the honest answer.
+	if slot.reverse != nil {
 		if agentPing(slot.reverse) == nil {
 			qgaUp = true
-		}
-	}
-	// FALL BACK TO QGA on the old socket, for a guest whose bootstrap still installs qemu-guest-agent.
-	if !qgaUp {
-		if sock := filepath.Join(d.work, "qga.sock"); fileExistsDaemon(sock) {
-			if qgaPing(sock) == nil {
-				qgaUp = true
-			}
 		}
 	}
 	d.lastProbe.set(&sshUp, &qgaUp)
@@ -267,19 +273,17 @@ func (d *Daemon) logHostSSHDiagnosis(host string, port int) {
 	log("tap on dial", "sh", "-c", capture)
 }
 
-// runProbes is the ticker, started once by the daemon.
-func (d *Daemon) runProbes(stop <-chan struct{}) {
-	// ONE MEASUREMENT IMMEDIATELY, so the first `/api/state` after a boot is not blank for ten
-	// seconds - which is exactly the window in which somebody is watching.
-	d.probeOnce()
-	ticker := time.NewTicker(probeInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			d.probeOnce()
-		}
+// measureProbes re-measures the facts IF THE LAST ANSWER IS STALE. There is no background ticker any
+// more: `withMeasuredFacts` calls this when `/api/state` is read, so the daemon runs no probe goroutine
+// and no 10-second timer at all when nothing is polling.
+//
+// THE CACHE IS WHAT MAKES THIS SAFE. Without `probeFreshFor`, a dashboard polling a few times a second
+// would open an ssh handshake and a QMP read on every request. With it, the expensive measurement runs
+// at most once per `probeFreshFor`, and a `wait_until: ssh` step - which polls far slower than that -
+// always gets a fresh answer.
+func (d *Daemon) measureProbes() {
+	if d.lastProbe.fresh() {
+		return
 	}
+	d.probeOnce()
 }
