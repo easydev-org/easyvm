@@ -3,27 +3,19 @@ on: workflow_dispatch
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
-      - name: vkms vs vgem renderD, inside privileged container with host modules
+      - name: HOST-level vkms vs vgem: which creates /dev/dri/renderD*
         run: |
-          echo "host kernel: $(uname -r)"
-          docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          run() {
-            local mod="$1"
-            docker run --rm --privileged --device /dev/kvm \
-              -v /lib/modules:/lib/modules:ro \
-              --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c "
-                (command -v modprobe >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq kmod >/dev/null 2>&1))
-                echo '--- modprobe $mod ---'
-                modprobe $mod 2>&1 && echo loaded || echo 'FAILED'
-                echo -n 'renderD: '; ls /dev/dri/renderD* 2>/dev/null || echo NONE
-                echo -n 'cards:   '; ls /dev/dri/card* 2>/dev/null || echo NONE
-                echo '--- qemu with egl-headless ---'
-                timeout 10 /opt/qemu-virgl/bin/qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-                  -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | tail -4 || echo \"exit=\$? (124=stayed up=GOOD)\"
-              "
-          }
-          echo "===== vkms ====="; run vkms
-          echo "===== vgem ====="; run vgem
+          echo "kernel: $(uname -r)"
+          echo "=== clean /dev/dri ==="; ls /dev/dri/ 2>&1 || echo none
+          echo "===== modprobe vkms (host) ====="
+          sudo modprobe vkms && echo "vkms loaded"
+          echo "dri:"; ls -l /dev/dri/ 2>&1
+          echo "renderD: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
+          sudo modprobe -r vkms 2>/dev/null; sleep 1
+          echo "===== modprobe vgem (host) ====="
+          sudo modprobe vgem && echo "vgem loaded"
+          echo "dri:"; ls -l /dev/dri/ 2>&1
+          echo "renderD: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
           echo "===== done ====="
