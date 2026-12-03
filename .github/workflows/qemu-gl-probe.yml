@@ -5,13 +5,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: which module gives renderD, and does qemu egl-headless work with it
+      - name: vgem render node + qemu egl-headless
         run: |
-          echo "=== vgem ==="; sudo modprobe vgem 2>&1 || echo "vgem no"; ls /dev/dri/ 2>&1
-          echo "=== vkms ==="; sudo modprobe vkms 2>&1 || echo "vkms no"; ls /dev/dri/ 2>&1
-          echo "=== renderD ==="; ls /dev/dri/renderD* 2>&1 || echo "no renderD"
-          sudo chmod 666 /dev/dri/renderD* 2>/dev/null || true
-          echo "===== qemu egl-headless WITH the render node ====="
-          docker run --rm --device /dev/kvm --device /dev/dri \
+          sudo modprobe vgem
+          ls -l /dev/dri/renderD128
+          docker run --rm --device /dev/kvm --device /dev/dri/renderD128:rwm \
             ghcr.io/easydev-org/easyvm:36e0f5c \
-            sh -c 'qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | head -15; echo "done"' || true
+            qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+              -display egl-headless -device virtio-gpu-gl -nodefaults -S > /tmp/q.out 2>&1 &
+          QPID=$!
+          sleep 6
+          kill $QPID 2>/dev/null || true
+          wait $QPID 2>/dev/null || true
+          echo "===== qemu output ====="; cat /tmp/q.out
