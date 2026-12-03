@@ -82,8 +82,9 @@ jobs:
           build-args: |
             QEMU_VERSION=${{ env.QEMU_VERSION }}
             VIRGL_VERSION=${{ env.VIRGL_VERSION }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+# NO gha CACHE: the `--load` path uses the docker driver, which cannot export a gha cache (MEASURED:
+          # `Cache export is not supported for the docker driver`). A qemu build here runs rarely, so no
+          # cache is a small cost for a build that actually works.
 
       - name: prove the binaries DO have virgl and the microvm CPU
         run: |
