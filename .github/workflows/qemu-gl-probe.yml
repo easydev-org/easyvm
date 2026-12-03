@@ -5,15 +5,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: vnc gl flag syntax + vnc help on qemu 11.1
+      - name: virtio-gpu-gl + -display vnc (no gl) - does it even start, and is fb readable
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          docker run --rm --device /dev/kvm --device /dev/dri --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
-            echo "=== -vnc help ==="; qemu-system-x86_64 -vnc help 2>&1 | head -20
-            echo "=== try -display vnc=127.0.0.1:9,gl=on ==="
-            timeout 4 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 256 -display vnc=127.0.0.1:9,gl=on -device virtio-gpu-gl -serial none 2>&1 | head -5; echo "rc=$?"
-            echo "=== does binary reference vnc gl / CONFIG_VNC_GL / vnc-opengl ? ==="
-            strings /opt/qemu-virgl/bin/qemu-system-x86_64 2>/dev/null | grep -iE "vnc.*opengl|opengl.*vnc|vnc-gl|CONFIG_VNC_GL|egl.*vnc" | sort -u | head
-          '
+          docker run --rm --device /dev/kvm --device /dev/dri --entrypoint python3 ghcr.io/easydev-org/easyvm:36e0f5c -c "
+          import socket, subprocess, time, os, json
+          # virtio-gpu-gl but a PLAIN vnc display (no egl-headless, no gl on vnc)
+          args=['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512',
+                '-display','vnc=127.0.0.1:7','-device','virtio-gpu-gl','-serial','none',
+                '-qmp','unix:/tmp/qmp.sock,server=on,wait=off']
+          p=subprocess.Popen(args, stderr=open('/tmp/q.err','w')); time.sleep(4)
+          print('started:', os.path.exists('/tmp/qmp.sock'))
+          if os.path.exists('/tmp/qmp.sock'):
+              s=socket.socket(socket.AF_UNIX); s.connect('/tmp/qmp.sock'); s.settimeout(6); s.recv(65536)
+              s.sendall(b'{\"execute\":\"qmp_capabilities\"}\n'); time.sleep(0.3); s.recv(65536)
+              s.sendall(b'{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"/tmp/f.png\",\"format\":\"png\"}}\n'); time.sleep(2)
+              try: print('screendump:', s.recv(65536)[:150])
+              except Exception as e: print('sd err', e)
+              print('file:', os.path.getsize('/tmp/f.png') if os.path.exists('/tmp/f.png') else 'NONE')
+          print('stderr:', open('/tmp/q.err').read()[-400:])
+          p.terminate()
+          "
           echo "===== done ====="
