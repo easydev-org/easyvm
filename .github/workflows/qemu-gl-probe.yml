@@ -5,20 +5,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: does -display dbus,gl=on accept GL and start with virtio-gpu-gl
+      - name: dbus display with machine-id + dbus-daemon, gl=on, can it start+render
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
           docker run --rm --device /dev/kvm --device /dev/dri \
             --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
+              # machine-id + a private dbus-daemon
+              mkdir -p /var/lib/dbus /run/dbus
+              [ -s /etc/machine-id ] || (cat /proc/sys/kernel/random/uuid | tr -d - > /etc/machine-id)
+              cp /etc/machine-id /var/lib/dbus/machine-id
               export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR
-              echo "=== A: -display dbus,gl=on ==="
+              eval "$(dbus-launch --sh-syntax 2>/dev/null)" || echo "no dbus-launch"
+              echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+              echo "=== -display dbus,gl=on with virtio-gpu-gl (start 6s) ==="
               timeout 6 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-                -display dbus,gl=on -device virtio-gpu-gl -serial none 2>&1 | head -8; echo "rcA=$?"
-              echo "=== B: -display dbus (no gl) ==="
-              timeout 6 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-                -display dbus -device virtio-vga -serial none 2>&1 | head -8; echo "rcB=$?"
-              echo "=== dbus-daemon present? qemu-dbus tools? ==="
-              command -v dbus-daemon dbus-run-session 2>&1 || echo "no dbus-daemon"
+                -display dbus,gl=on -device virtio-gpu-gl -serial none 2>&1 | head -10
+              echo "rc=$?"
             '
           echo "===== done ====="
