@@ -29,10 +29,13 @@ func TestAssertedToolsAreInstalled(t *testing.T) {
 	// A handful of commands are provided by the base image or by a dependency and are listed here
 	// rather than guessed at.
 	from := map[string]string{
-		"qemu-system-x86": "qemu-system-x86",
-		"qemu-img":        "qemu-utils",
-		"ovmf":            "ovmf",
-		"swtpm":           "swtpm",
+		// qemu-system-x86 AND qemu-img ARE NOT APT PACKAGES HERE ANY MORE: they are COPIED from the
+		// self-built `qemu-virgl` stage (`.github/qemu-virgl.Dockerfile`), because the distro qemu has
+		// no virgl and a headless GNOME needs a render node. The COPY is asserted at build time (the
+		// self-check greps `virtio-gpu-gl` and `egl-headless`), not by an apt name, so they are not in
+		// this apt map. See TestTheDaemonPackagesAreTheOnesThatCarryTheDaemons for the COPY check.
+		"ovmf":  "ovmf",
+		"swtpm": "swtpm",
 		// SMBD, debugfs, xorriso, mtools, 7z, aria2c, unzstd AND wimlib-imagex WERE IN THIS MAP, and
 		// every one is gone from the image with a measured reason - the HTTP share replaced SMB, the
 		// desktop seeder replaced offline ext4 editing, and the ISO/FAT/WIM surgery belonged to the
@@ -193,14 +196,29 @@ func TestTheDaemonPackagesAreTheOnesThatCarryTheDaemons(t *testing.T) {
 	// ISO/FAT/WIM tools served the deleted `.walk` vocabulary. What is left is the qemu split that
 	// still bites (`qemu-img` is in `qemu-utils`, not `qemu-system-x86`) and the one procps binary.
 	pairs := map[string]string{
-		"qemu-img": "qemu-utils", // not qemu-system-x86
-		"sysctl":   "procps",     //
+		"sysctl": "procps", //
 	}
 	for tool, pkg := range pairs {
 		if !installed[pkg] {
 			t.Errorf("%s comes from %s, which is not in the apt list. Installed: %v", tool, pkg,
 				sortedKeys(installed))
 		}
+	}
+
+	// = qemu AND qemu-img COME FROM THE SELF-BUILT qemu-virgl STAGE, NOT apt ================
+	//
+	// MEASURED: the distro `qemu-system-x86` has no virtio-gpu-gl / egl-headless, so a headless GNOME
+	// cannot run Wayland. qemu is now COPIED from `ghcr.io/.../easyvm-qemu-virgl` (built by
+	// `.github/qemu-virgl.Dockerfile`). The Containerfile must therefore contain that COPY and the
+	// build-time assertion that the copied qemu really has the GL devices - not an apt name.
+	text := string(body)
+	if !strings.Contains(text, "COPY --from=qemu-virgl") {
+		t.Error("qemu must be COPIED from the qemu-virgl stage (no `COPY --from=qemu-virgl` found); " +
+			"the distro qemu has no virgl")
+	}
+	if !strings.Contains(text, "virtio-(vga|gpu)-gl") {
+		t.Error("the Containerfile must ASSERT the copied qemu has virtio-gpu-gl, or a GL-less qemu " +
+			"ships and GNOME silently falls back to X11")
 	}
 }
 
