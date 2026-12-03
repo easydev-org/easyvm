@@ -1,0 +1,23 @@
+name: vgem-host-test
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: host kernel + whoami + /dev/dri before
+        run: |
+          echo "kernel: $(uname -r)"
+          echo "user: $(id)"
+          echo "sudo: $(sudo -n true 2>&1 && echo OK || echo NO)"
+          echo "=== /dev/dri BEFORE ==="; ls -l /dev/dri/ 2>&1 || echo "none"
+      - name: modprobe vgem on the HOST
+        run: |
+          sudo modprobe vgem && echo "modprobe vgem OK"
+          echo "lsmod vgem:"; lsmod | grep vgem || echo "not in lsmod"
+          echo "=== /dev/dri AFTER ==="; ls -l /dev/dri/ 2>&1
+          test -e /dev/dri/renderD128 && echo "renderD128 EXISTS" || echo "renderD128 MISSING"
+      - name: does it PERSIST into the next step
+        run: |
+          echo "=== /dev/dri in a LATER step ==="; ls -l /dev/dri/ 2>&1
+          test -e /dev/dri/renderD128 && echo "renderD128 STILL THERE" || echo "renderD128 GONE"
