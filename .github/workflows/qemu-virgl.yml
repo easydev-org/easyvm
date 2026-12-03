@@ -1,0 +1,114 @@
+name: qemu-virgl
+
+# = A qemu BUILT WITH VIRGL, BECAUSE THE DISTRO'S IS NOT ==============================
+#
+# MEASURED: Debian/Ubuntu's packaged `qemu-system-x86` is compiled WITHOUT `--enable-opengl
+# --enable-virglrenderer`, so it has no `virtio-vga-gl` / `virtio-gpu-gl` device and no
+# `-display egl-headless`. `qemu-system-x86_64 -device help | grep -i gl` is empty, its Depends has no
+# libvirglrenderer, and `libvirglrenderer1` is not even in the archive.
+#
+# WITHOUT those, a guest on a headless runner gets `virtio-vga` with NO render node
+# (`card0`/`fb0` only, no `/dev/dri/renderD*`), and mutter's Wayland backend - which needs EGL/KMS,
+# unsupported by software drivers - cannot start, so GDM silently falls back to X11.
+#
+# THIS WORKFLOW builds qemu 11.1.0 (the version the image already pins for measurement parity) from
+# source with virgl, plus virglrenderer, into ONE image that the runtime image copies qemu from. On a
+# GPU-less runner virglrenderer uses MESA's llvmpipe (pure CPU), so `virtio-gpu-gl` works headless:
+# the guest gets a render node and GNOME runs Wayland natively.
+#
+# ONLY x86_64 host and x86_64-softmmu target are built - the guests here are all x86_64, and building
+# every target would triple the compile for nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the image to ghcr"
+        type: boolean
+        default: true
+
+concurrency:
+  group: qemu-virgl
+  cancel-in-progress: true
+
+env:
+  # ONE TAG. A build here is a toolchain, not a release artefact: the runtime image pins this tag, so a
+  # change is deliberate and re-pins it rather than silently moving all consumers.
+  IMAGE: ghcr.io/${{ github.repository }}-qemu-virgl
+  QEMU_VERSION: "11.1.0"
+  VIRGL_VERSION: "1.1.0"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # only needed if this repo carries a Dockerfile for the toolchain image; the build is inline.
+          sparse-checkout: |
+            .github
+
+      - name: log in to ghcr
+        if: github.event_name != 'workflow_dispatch' || inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # = THE TOOLCHAIN IMAGE =========================================================
+      #
+      # Builder stages produce /qemu (qemu-system-x86_64, qemu-img, and the datadir) and /virgl (the
+      # shared libs + drm render nodes vulkan/GL). The final stage is a THIN image carrying only the
+      # binaries and their shared libraries, so the runtime image COPYs qemu from here without pulling
+      # a compiler toolchain into itself.
+      - name: build the qemu-virgl toolchain image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: .github/qemu-virgl.Dockerfile
+          platforms: linux/amd64
+          # LOAD INTO THE LOCAL DAEMON so the next steps can test the binaries BEFORE any push. A
+          # toolchain that cannot name Skylake-Client-v4 or lacks virtio-vga-gl must fail here, not in
+          # a guest boot three repos later.
+          load: true
+          push: false
+          tags: qemu-virgl:test
+          build-args: |
+            QEMU_VERSION=${{ env.QEMU_VERSION }}
+            VIRGL_VERSION=${{ env.VIRGL_VERSION }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: prove the binaries DO have virgl and the microvm CPU
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh qemu-virgl:test -c '
+            set -eux
+            qemu-system-x86_64 --version | head -1
+            echo "=== virtio-gpu-gl must exist ==="
+            qemu-system-x86_64 -device help 2>&1 | grep -iE "virtio-(vga|gpu)-gl"
+            echo "=== egl-headless display must exist ==="
+            qemu-system-x86_64 -display help 2>&1 | grep -i egl-headless
+            echo "=== Skylake-Client-v4 must be a known cpu (the whole image depends on it) ==="
+            qemu-system-x86_64 -cpu help 2>&1 | grep -q Skylake-Client-v4
+            echo "=== virglrenderer linked ==="
+            ldd $(command -v qemu-system-x86_64) | grep -i virgl
+            qemu-img --version | head -1
+            echo OK
+          '
+
+      - name: push the toolchain image (latest + sha)
+        if: github.event_name != 'workflow_dispatch' || inputs.push
+        run: |
+          set -euo pipefail
+          docker tag qemu-virgl:test "$IMAGE:latest"
+          docker tag qemu-virgl:test "$IMAGE:${GITHUB_SHA::12}"
+          docker push "$IMAGE:latest"
+          docker push "$IMAGE:${GITHUB_SHA::12}"
+          echo "pushed $IMAGE:latest and $IMAGE:${GITHUB_SHA::12}"

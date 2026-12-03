@@ -15,6 +15,23 @@
 # WHAT IS KEPT FROM IT: the qemu VERSION. 11.1.0 is what every measurement in easydiskbake was
 # taken with, including `-cpu Skylake-Client-v4`. Debian's own trixie package is older. The next
 # section pins it the same way and for the same reason.
+# = THE SELF-BUILT qemu WITH VIRGL, COPIED IN AS A LAYER SOURCE =======================
+#
+# MEASURED: the distro's `qemu-system-x86` has NO `virtio-vga-gl` and no `-display egl-headless`,
+# because Debian/Ubuntu compile it without `--enable-opengl --enable-virglrenderer`. Without those a
+# headless guest gets `virtio-vga` with no render node, and mutter's Wayland backend (which needs
+# EGL/KMS) cannot start, so GDM falls back to X11.
+#
+# `.github/workflows/qemu-virgl.yml` builds qemu (same 11.1.0 version the measurements used) with
+# virgl and publishes it to ghcr as `<repo>-qemu-virgl:latest`. This stage COPIES its /opt/qemu-virgl
+# so the runtime image carries a GL-capable qemu. ON A GPU-LESS RUNNER virglrenderer falls back to
+# MESA llvmpipe (CPU), so `virtio-gpu-gl` still yields a render node - that is the point.
+#
+# THE TAG IS A PIN, not `latest`: a qemu swap is a machine change and must be deliberate. Bump it when
+# the qemu-virgl workflow publishes a new build.
+ARG QEMU_VIRGL_IMAGE=ghcr.io/easydev-org/easyvm-qemu-virgl:latest
+FROM ${QEMU_VIRGL_IMAGE} AS qemu-virgl
+
 FROM debian:trixie-slim AS easyvm-runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -127,8 +144,8 @@ RUN set -eux; \
         > /etc/apt/sources.list.d/qemu-snapshot.list; \
     apt-get update; \
     apt-get -y --no-install-recommends -t sid install \
-        "qemu-system-x86=${VERSION_QEMU}" \
-        "qemu-utils=${VERSION_QEMU}" \
+        # qemu AND qemu-img COME FROM THE qemu-virgl STAGE BELOW, NOT apt - the distro build has no
+        # virgl. What apt still supplies from the snapshot here is OVMF (firmware) and swtpm (TPM).
         ovmf \
         # swtpm IS FROM THE SAME SNAPSHOT AS QEMU, so a TPM protocol version and a qemu that speaks
         # it are the same generation. It was MISSING from this list when this file was rewritten
@@ -156,6 +173,23 @@ RUN set -eux; \
 # the source mode, and the artifact it comes from is a zip that carries none - so the workflow
 # chmods before the COPY and this line guarantees the result either way. A build that depends on one
 # of the two is a build that breaks when the other changes.
+# = THE SELF-BUILT qemu, INTO THIS IMAGE =============================================
+#
+# COPIED, NOT INSTALLED: `/opt/qemu-virgl` is the toolchain image's payload (binaries + datadir + the
+# shared libraries they link). The binaries go on PATH, and the bundled libs on LD_LIBRARY_PATH so a
+# qemu built against a slightly different soname set than this base still resolves. `qemu-img` is a
+# symlink to the same toolchain's qemu-img.
+COPY --from=qemu-virgl /opt/qemu-virgl/ /opt/qemu-virgl/
+ENV PATH=/opt/qemu-virgl/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/qemu-virgl/lib:/opt/qemu-virgl/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
+# A FRESH ldconfig entry, so a dlopen of the bundled virglrenderer/EGL libraries finds them too.
+RUN set -eux; \
+    echo "/opt/qemu-virgl/lib" > /etc/ld.so.conf.d/qemu-virgl.conf; \
+    echo "/opt/qemu-virgl/lib/x86_64-linux-gnu" >> /etc/ld.so.conf.d/qemu-virgl.conf; \
+    ldconfig; \
+    qemu-system-x86_64 --version | head -1; \
+    qemu-img --version | head -1
+
 COPY --chmod=0755 dist/easyvm /usr/local/bin/easyvm
 
 
@@ -171,6 +205,13 @@ RUN set -eux; \
     qemu-system-x86_64 -cpu help 2>&1 | grep -q 'Skylake-Client-v4' || \
       { echo "=== THIS qemu DOES NOT KNOW Skylake-Client-v4 ==="; \
         qemu-system-x86_64 -cpu help 2>&1 | grep -i skylake || true; exit 1; }; \
+    # THE VIRGL BUILD IS THE REASON THIS IMAGE EXISTS. If the copied qemu somehow lacks virtio-gpu-gl
+    # or egl-headless we are back to a GL-less qemu and GNOME will silently fall back to X11 - so the
+    # build FAILS here, at the toolchain, not in a guest three repos later.
+    qemu-system-x86_64 -device help 2>&1 | grep -iqE 'virtio-(vga|gpu)-gl' || \
+      { echo "=== THIS qemu HAS NO virtio-gpu-gl (virgl missing) ==="; exit 1; }; \
+    qemu-system-x86_64 -display help 2>&1 | grep -iq egl-headless || \
+      { echo "=== THIS qemu HAS NO -display egl-headless ==="; exit 1; }; \
     ls -l /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd; \
     swtpm --version; \
     dnsmasq --version | head -1; \
