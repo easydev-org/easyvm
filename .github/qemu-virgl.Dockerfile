@@ -98,8 +98,8 @@ RUN set -eux; \
         --enable-opengl \
         --enable-virglrenderer \
         --enable-slirp \
-        --enable-vnc --enable-vnc-jpeg --enable-vnc-png \
-        --disable-docs --disable-tools --disable-guest-agent \
+        --enable-vnc \
+        --disable-docs \
         ; \
     make -j"$(nproc)"; \
     make install DESTDIR=/qemu-root
