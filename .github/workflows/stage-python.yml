@@ -430,6 +430,19 @@ jobs:
             set -eu
             script="$WORK/${{ matrix.script }}"
             [ -f "$script" ] || { echo "::error::no walkthrough at $script"; exit 1; }
+            # GITHUB_TOKEN IS EXPORTED HERE BECAUSE A WALKTHROUGH THAT PULLS A TAG NEEDS IT.
+            #
+            # `log-stream` runs the command in a shell of its own, and this one inherited NO token -
+            # MEASURED on run 47043211281, where the windows-10 walkthrough's `stage_agent` called
+            # `.github/pull-artifact.sh` and it answered
+            #
+            #     ::error::GITHUB_TOKEN is empty; a private package needs it and an anonymous pull
+            #     answers 401
+            #
+            # from INSIDE the walkthrough, so the leg died before it booted anything. Every other
+            # place this repository pulls a tag is a step with a token; this is the one that is not,
+            # and now it is.
+            export GITHUB_TOKEN="${{ github.token }}"
             PYTHONUNBUFFERED=1 easyvm-run-async "$script" \
               --work "$WORK" \
               --daemon-work "$DAEMON_WORK" \
