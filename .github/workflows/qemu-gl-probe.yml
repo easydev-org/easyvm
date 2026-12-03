@@ -5,15 +5,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: vgem render node + qemu egl-headless (entrypoint qemu, not easyvm)
+      - name: virtio-gpu-gl with -display none (no renderD at all) - does it run?
         run: |
-          sudo modprobe vgem
-          ls -l /dev/dri/renderD128
+          ls /dev/dri 2>&1 || echo "NO /dev/dri"
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          echo "===== qemu with vgem renderD ====="
-          timeout 15 docker run --rm --entrypoint /opt/qemu-virgl/bin/qemu-system-x86_64 \
-            --device /dev/kvm --device /dev/dri/renderD128 \
+          echo "===== A: -display none + virtio-gpu-gl ====="
+          timeout 12 docker run --rm --entrypoint /opt/qemu-virgl/bin/qemu-system-x86_64 \
+            --device /dev/kvm ghcr.io/easydev-org/easyvm:36e0f5c \
+            -machine microvm,accel=kvm,pcie=on -m 512 -display none -device virtio-gpu-gl -nodefaults -S 2>&1 || echo "exitA=$?"
+          echo "===== B: -display egl-headless, EGL surfaceless + virtio-gpu-gl (no renderD) ====="
+          timeout 12 docker run --rm --entrypoint /opt/qemu-virgl/bin/qemu-system-x86_64 \
+            -e EGL_PLATFORM=surfaceless -e LIBGL_ALWAYS_SOFTWARE=1 --device /dev/kvm \
             ghcr.io/easydev-org/easyvm:36e0f5c \
-            -machine microvm,accel=kvm,pcie=on -m 512 \
-            -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 || echo "exit=$?"
+            -machine microvm,accel=kvm,pcie=on -m 512 -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 || echo "exitB=$?"
           echo "===== done ====="
