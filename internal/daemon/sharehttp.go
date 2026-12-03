@@ -112,28 +112,34 @@ func (d *Daemon) handleShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// THE DIRECTORY IS ASKED OF THE MACHINE THAT IS SERVING IT, so a daemon with no machine answers
-	// 503 rather than serving whatever a previous run left behind.
+	// = THE DIRECTORY IS THE SAME ONE THE WRITER USES, MACHINE OR NOT ====================
 	//
-	// THE MESSAGE NO LONGER TELLS A READER TO WRITE A `share_serve:` STEP. That key is gone: the
-	// share is always on, so "no directory" now means one of two things a reader can act on - there
-	// is no machine in this daemon yet, or the directory could not be created (a permission problem,
-	// which `ShareDir` logs with the underlying error).
+	// IT USED TO ANSWER 503 "no machine is running" WHEN NO MACHINE EXISTED, and that was wrong for
+	// the same reason the write path was: the share is a HOST directory (`$HOME/shared`) that exists
+	// before and after any guest. MEASURED while testing this endpoint against a bare daemon (no
+	// machine): `POST /shared/<5.3 MB>` wrote correctly, and then the `GET` of the same name answered
+	//
+	//	no machine is running, so there is nothing to serve a share from
+	//
+	// - a 65-byte body where a binary should be. In a real leg the guest is booted when it fetches,
+	// so a machine IS up and this path worked; but "the read needs a machine and the write does not"
+	// is a rule with no reason behind it, and it made the endpoint untestable on its own.
+	//
+	// SO: ASK THE MACHINE FIRST (it may have been given a directory of its own), AND FALL BACK TO THE
+	// DEFAULT - exactly what `writeShareFile` does, so a reader always sees what a writer wrote.
 	var dir string
 	if err := d.withMachine(func(dr MachineDriver) error {
 		if sv, ok := dr.(interface{ ShareDir() string }); ok {
 			dir = sv.ShareDir()
 		}
 		return nil
-	}); err != nil {
-		http.Error(w, "no machine is running, so there is nothing to serve a share from",
-			http.StatusServiceUnavailable)
-		return
-	}
-	if dir == "" {
-		http.Error(w, "the shared directory could not be prepared; see the daemon log",
-			http.StatusServiceUnavailable)
-		return
+	}); err != nil || dir == "" {
+		dir = defaultShareDir()
+		if err := prepareShareDir(dir); err != nil {
+			http.Error(w, "the shared directory could not be prepared; see the daemon log",
+				http.StatusServiceUnavailable)
+			return
+		}
 	}
 
 	// A FILE SERVER WITH A PHONE BOOK'S WORTH OF WARNINGS is still the right tool: it handles ranges,
