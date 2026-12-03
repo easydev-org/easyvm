@@ -3,22 +3,23 @@ on: workflow_dispatch
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
-      - name: privileged container + host /lib/modules -> modprobe vgem -> qemu GL
+      - name: vkms ALONE -> renderD? then vgem ALONE -> renderD? then qemu
         run: |
+          echo "== kernel: $(uname -r) =="
+          echo "===== vkms only ====="
+          sudo modprobe vkms 2>&1 && echo "vkms loaded" || echo "vkms unavailable"
+          ls -l /dev/dri/ 2>&1
+          echo "renderD after vkms: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
+          sudo modprobe -r vkms 2>/dev/null || true
+          echo "===== vgem only ====="
+          sudo modprobe vgem 2>&1 && echo "vgem loaded" || echo "vgem unavailable"
+          ls -l /dev/dri/ 2>&1
+          echo "renderD after vgem: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
+          echo "===== qemu with whatever renderD exists ====="
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          echo "host modules dir:"; ls /lib/modules/
-          echo "===== privileged + host /lib/modules mount ====="
-          timeout 40 docker run --rm --privileged --device /dev/kvm \
-            -v /lib/modules:/lib/modules:ro -v /dev:/dev \
-            --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
-              (command -v modprobe || (apt-get update -qq && apt-get install -y -qq kmod >/dev/null 2>&1)) 
-              echo "modprobe: $(command -v modprobe 2>/dev/null || echo none)"
-              modprobe vgem 2>&1 && echo "modprobe vgem OK" || echo "modprobe vgem FAILED"
-              ls -l /dev/dri/ 2>&1
-              echo "--- qemu ---"
-              timeout 10 /opt/qemu-virgl/bin/qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-                -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | head -6 || echo "exit=$? (124=stayed up=GOOD)"
-            ' 2>&1 || echo "outer=$?"
+          timeout 12 docker run --rm --entrypoint /opt/qemu-virgl/bin/qemu-system-x86_64 \
+            --device /dev/kvm --device /dev/dri ghcr.io/easydev-org/easyvm:36e0f5c \
+            -machine microvm,accel=kvm,pcie=on -m 512 -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | tail -6 || echo "exit=$? (124=GOOD)"
           echo "===== done ====="
