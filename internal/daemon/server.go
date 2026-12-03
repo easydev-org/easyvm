@@ -147,6 +147,10 @@ type machineSlot struct {
 	// started is when the slot was reserved, for the errors that name how long something has held it
 	// and for the abandoned-run check below.
 	started time.Time
+	// reverse is the listener the guest's easyvm-agent dials OUT to (see reverse.go). Under NAT-only
+	// the daemon cannot dial INTO the guest, so the agent connects to the daemon and this holds the
+	// accepted connection. Nil for a machine launched without an agent channel.
+	reverse *reverseAgent
 }
 
 // slotPhase is where a machine is in its life. THE ZERO VALUE IS `absent`, so a nil slot and an unused
@@ -524,8 +528,6 @@ func (d *Daemon) handle(req Request) Response {
 	case protocol.CommandStopRecording:
 		return d.stopRecording()
 
-
-
 	case protocol.CommandStop:
 		// `stop` IS `destroy` FOR A `launch` MACHINE: mark the slot as stopping UNDER THE LOCK, take
 		// its closer, release, then wait for the teardown. A caller that failed mid-walkthrough gets
@@ -711,7 +713,6 @@ func (d *Daemon) handle(req Request) Response {
 		"startrecording, stoprecording, status, stop, shutdown, ping, "+
 		"screenshot, click, double, key or type", req.Command)}
 }
-
 
 // snapshot copies the state under the lock.
 func (d *Daemon) snapshot() State {

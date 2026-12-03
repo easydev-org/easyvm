@@ -115,6 +115,23 @@ func (d *Daemon) launch(req Request) Response {
 		return Response{OK: false, Error: fmt.Sprintf("boot: %v", err)}
 	}
 
+	// START THE REVERSE AGENT LISTENER AFTER BOOT, BECAUSE THE BRIDGE ADDRESS DOES NOT EXIST BEFORE IT.
+	// `Boot` calls easyvmnet.Up, which is what assigns 172.30.0.1 to qemubr0; binding that address
+	// earlier fails "cannot assign requested address". Boot returns once qemu published its QMP socket,
+	// which is BEFORE the guest's userspace (and its agent) starts - so the listener is accepting
+	// before the guest dials, even though it comes after Boot in this function.
+	reverse, rerr := startReverseAgent("")
+	if rerr != nil {
+		// NOT FATAL: a machine can boot and be used over ssh/QGA without an agent channel. But it is
+		// logged, because the `agent`/`qga exec` commands will then say "no reverse listener".
+		concrete.Log(fmt.Sprintf("  reverse agent listener not started: %v", rerr))
+		reverse = nil
+	} else {
+		c := closeDriver
+		closeDriver = func() { reverse.Close(); c() }
+	}
+
+	slot.reverse = reverse
 	if err := d.publish(slot, concrete, closeDriver); err != nil {
 		closeDriver()
 		d.abandonSlot(slot, err)
@@ -289,80 +306,54 @@ func (d *Daemon) qgaOne(req Request) Response {
 	if req.Text == "" {
 		return Response{OK: false, Error: "`qga` needs `text`, e.g. `ping` or `exec id -un`"}
 	}
-	if _, err := d.runningMachine(); err != nil {
+	if slot, err := d.runningMachine(); err != nil {
 		return Response{OK: false, Error: err.Error()}
+	} else {
+		return d.qgaOverReverse(slot, req)
 	}
-	// = TWO AGENTS, ONE SOCKET, AND THE DAEMON PICKS ==================================
-	//
-	// qemu serves ONE virtio-serial port per `-chardev socket,...` line, and both agents attach to
-	// it under DIFFERENT port names: qemu-guest-agent opens `org.qemu.guest_agent.0`, easyvm-agent
-	// opens `org.easyvm.agent.0`. Whichever the guest is running is the one that answers, and its
-	// protocol is the one that works.
-	//
-	// SO EACH OP TRIES THE easyvm-agent PROTOCOL FIRST (length-prefixed frames, a job that blocks on
-	// the guest) AND FALLS BACK TO QGA (newline JSON, poll a pid). The first call that succeeds is
-	// the agent that is there; a guest with neither reports the QGA error, which names the socket.
-	sock := filepath.Join(d.work, "qga.sock")
-	auth := req.AgentToken
+}
+
+// qgaOverReverse serves `ping`, `info` and `exec` over the machine's REVERSE agent connection (the
+// guest dialled the daemon at boot; see reverse.go). Under NAT-only this is the only way to reach the
+// guest's agent: the daemon cannot dial in.
+//
+// IT DOES NOT FALL BACK TO QGA. The pipeline standardises on easyvm-agent over the reverse channel;
+// qemu-guest-agent (QGA) is the OLD transport and is being removed. A guest that still speaks QGA is
+// a guest whose bootstrap has not been updated, and saying so plainly is better than a silent
+// second path that would keep two transports alive for ever.
+func (d *Daemon) qgaOverReverse(slot *machineSlot, req Request) Response {
+	if slot.reverse == nil {
+		return Response{OK: false, Error: "this machine has no reverse agent listener; it was " +
+			"launched without the agent channel"}
+	}
 	fields := strings.Fields(req.Text)
 	switch fields[0] {
 	case "ping":
-		if err := agentPing(sock, auth); err == nil {
-			return Response{OK: true, Output: "ok (easyvm-agent)\n"}
+		if err := agentPing(slot.reverse); err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("agent ping: %v", err)}
 		}
-		if err := qgaPing(sock); err != nil {
-			return Response{OK: false, Error: fmt.Sprintf("qga ping: %v", err)}
-		}
-		return Response{OK: true, Output: "ok (qemu-guest-agent)\n"}
+		return Response{OK: true, Output: "ok (easyvm-agent)\n"}
 	case "info":
-		if out, err := agentInfoString(sock, auth); err == nil {
-			return Response{OK: true, Output: out}
-		}
-		out, err := qgaInfo(sock)
+		out, err := agentInfoString(slot.reverse)
 		if err != nil {
-			return Response{OK: false, Error: fmt.Sprintf("qga info: %v", err)}
+			return Response{OK: false, Error: fmt.Sprintf("agent info: %v", err)}
 		}
 		return Response{OK: true, Output: out}
 	case "exec":
-		// = THE REST OF THE LINE IS ONE SHELL COMMAND, NOT A SPLIT ARGV ====================
-		//
-		// MEASURED in the sandbox pod: `qga exec sh -c "id -un; hostname"` was split by
-		// `strings.Fields` into `sh`, `-c`, `"id`, `-un;`... so the guest received a shell whose
-		// -c argument was `"id` - it answered
-		//
-		//     -un;: 1: Syntax error: Unterminated quoted string
-		//
-		// A walkthrough that wants to configure a disk needs compound commands (fetch a script, run
-		// it, check a file), and splitting on whitespace makes every one of them impossible.
-		//
-		// SO THE COMMAND IS RUN THE WAY A PERSON MEANS IT, through the GUEST'S OWN SHELL. WHICH SHELL
-		// DEPENDS ON THE GUEST, and assuming one was the defect: a Windows guest has no `/bin/sh`,
-		// so every `qga exec` against a Windows disk failed before it ran anything. The guest family
-		// arrives on `launch` as `os` and is remembered, so the wrapper is chosen once, here.
+		// THE REST OF THE LINE IS ONE SHELL COMMAND. The agent runs it through the guest's own shell,
+		// chosen by the guest's OS on the agent side (sh -c on Unix, cmd.exe /c on Windows), so the
+		// daemon hands over the LINE verbatim - it does not pick a shell here.
 		line := strings.TrimSpace(strings.TrimPrefix(req.Text, "exec"))
 		if line == "" {
 			return Response{OK: false, Error: "`qga exec` needs a command line"}
 		}
-		// WINDOWS IS `cmd.exe /c`, EVERYTHING ELSE IS `sh -c`. A guest whose family was never set
-		// keeps `sh -c`, which is what every Linux/macOS/BSD leg already relies on.
-		argv := []string{"sh", "-c", line}
-		if slot, _ := d.slot(); driverOS(slot.driver) == "windows" {
-			argv = []string{"cmd.exe", "/c", line}
-		}
-		// THE easyvm-agent PROTOCOL FIRST: it runs the line through the guest's own shell, so it
-		// takes the LINE and not argv, and its answer arrives in one blocking round trip.
-		code, out, err := agentExec(sock, auth, line, nil, 120*time.Second)
+		code, out, err := agentExec(slot.reverse, line, nil, 120*time.Second)
 		if err != nil {
-			// NOT THERE? Then the guest may be running qemu-guest-agent instead, and that path is
-			// unchanged.
-			code, out, err = qgaExec(sock, argv, 120*time.Second)
-		}
-		if err != nil {
-			return Response{OK: false, Error: fmt.Sprintf("qga exec: %v", err)}
+			return Response{OK: false, Error: fmt.Sprintf("agent exec: %v", err)}
 		}
 		// THE EXIT STATUS IS PART OF THE ANSWER, and a non-zero one is NOT an error here: the caller
-		// runs `sh -c` on purpose so it can test (`[ -f /x ] && ...`). An error is a failure to RUN
-		// the command; a status is what the command said.
+		// runs a shell line on purpose so it can test (`[ -f /x ] && ...`). An error is a failure to
+		// RUN the command; a status is what the command said.
 		return Response{OK: true, Output: out, Status: code}
 	}
 	return Response{OK: false, Error: fmt.Sprintf("`qga` does not know %q; it knows ping, info and "+

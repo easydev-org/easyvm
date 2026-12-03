@@ -1,51 +1,65 @@
 package daemon
 
-// THE `agent` COMMAND: ONE HTTP REQUEST TO THE easyvm-agent INSIDE A GUEST.
+// THE `agent` COMMAND: ONE REQUEST TO THE easyvm-agent INSIDE A GUEST, OVER THE REVERSE CHANNEL.
 //
-// = WHY A PROXY AND NOT ANOTHER GUEST TRANSPORT ==========================================
+// = WHY THIS IS NO LONGER AN HTTP PROXY ==================================================
 //
-// easyvm-agent (github.com/easydev-org/easyvm-agent) is ONE static Go binary that serves a tiny
-// HTTP API - `/healthz`, `/exec`, `/files`, `/file`, `/shutdown` - and builds for Windows, Linux,
-// the BSDs and macOS from the same source. That is the point: a guest that ships it needs no sshd,
-// no account, no qemu-guest-agent and no virtio-serial driver, which is exactly what a Windows
-// disk had none of and why `qga` could never reach it (four rounds of `guest-ping` timing out on a
-// guest whose desktop was plainly up).
+// It used to dial `http://172.30.0.2:47590` - an INBOUND connection into the guest. The pipeline is
+// NAT-ONLY now: nothing outside can open a connection into the guest without a per-port DNAT, so
+// that shape only ever worked because the tap is a plain bridge inside the container (not real NAT).
+// The guest's easyvm-agent now DIALS OUT to the daemon at boot (reverse.go), and this command sends
+// the request over that accepted connection using the same length-prefixed protocol.
 //
-// THE GUEST IS ON THE TAP BRIDGE AT A FIXED ADDRESS, and the daemon is the machine that owns that
-// bridge, so the daemon can dial it directly. `adbOne` already does exactly this at
-// `172.30.0.2:5555`; this is the same shape at the agent's port.
+// = THE REQUEST IS STILL CALLER-SHAPED ==================================================
 //
-// WHY NOT `hostfwd`: the Windows legs use a tap with DNAT (`applyForwards`), not qemu user-mode
-// network, so qemu's `hostfwd` is not in play. A DNAT of 47590 is possible (`Up` takes extra
-// ports) but it would put the agent on the bridge for every context that can reach 172.30.0.1 -
-// the daemon dialling its own guest needs no such exposure.
+// The `agent` command keeps its old contract - a path plus an optional JSON body - because callers
+// already speak it. But the easyvm-agent PROTOCOL is op-based (`ping`/`info`/`exec`/`file.*`), not
+// HTTP-paths, so this maps the small set of paths the pipeline uses onto ops. A path this build does
+// not know is refused with a sentence naming the ops it does (`info` lists them), rather than being
+// passed through to an endpoint that does not exist on the reverse protocol.
+//
+// = WHY THERE IS NO TOKEN PARAMETER ANY MORE ============================================
+//
+// The token is the LISTENER's: the guest presents it in every frame's `auth` (reverse.go holds it).
+// A caller that wanted to override the token per request had the wrong idea of where the secret
+// lives - the daemon owns the channel and its secret; the caller never did.
 
 import (
+	"encoding/json"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"strings"
 	"time"
 )
 
-const (
-	// THE AGENT'S DEFAULT PORT is easyvm-agent's own (`defaultPort = 47590`). A guest that runs it
-	// with another `-port` is rare enough that the default is the whole story; `agent_port` would
-	// be a second place to keep in step, and there is one guest per daemon.
-	agentDefaultPort = 47590
-	// THE GUEST'S FIXED ADDRESS ON THE BRIDGE, the same constant `adbOne` defaults to.
-	agentGuestIP = "172.30.0.2"
-)
+// parseExecBody reads an `/exec` body: {"sh":"a shell line"} or {"argv":["prog","arg"]}. Exactly one
+// must be present, which is the same contract easyvm-agent's `exec` op enforces - so a body this
+// daemon accepts is a body the agent will run.
+func parseExecBody(body string) (shell string, argv []string, err error) {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "", nil, fmt.Errorf("`/exec` needs a body: {\"sh\":\"...\"} or {\"argv\":[...]}")
+	}
+	var req struct {
+		Sh   string   `json:"sh"`
+		Argv []string `json:"argv"`
+	}
+	if e := json.Unmarshal([]byte(body), &req); e != nil {
+		return "", nil, fmt.Errorf("the /exec body is not JSON: %w", e)
+	}
+	if req.Sh == "" && len(req.Argv) == 0 {
+		return "", nil, fmt.Errorf("`/exec` needs `sh` or `argv`")
+	}
+	return req.Sh, req.Argv, nil
+}
 
-// agentOne serves one `agent` request by making the same request to the guest's agent.
+// agentOne serves one `agent` request over the machine's reverse channel.
 //
-//	text        the path and query: "/healthz", "/exec", "/file?path=..."
-//	agent_body  the JSON body to POST; empty means GET
+//	text        the path, one of: /healthz, /exec (body = {"sh":..} or {"argv":[..]}), /info
+//	agent_body  the JSON body to send, when the op takes one
 //
-// THE RESPONSE IS PASSED THROUGH AS THE GUEST SENT IT: its status becomes `status`, its body
-// becomes `output`. A caller that asked `/exec` gets `{code,stdout,stderr}` back verbatim, so the
-// Python side parses the agent's own contract and this proxy invents nothing.
+// THE ANSWER IS THE AGENT'S OWN: an `exec` gives back the command's combined output, and its exit
+// status becomes `Status`, so the caller reads the same {code,stdout,stderr}-equivalent it did with
+// HTTP - just without a port in between.
 func (d *Daemon) agentOne(req Request) Response {
 	path := strings.TrimSpace(req.Text)
 	if path == "" {
@@ -54,51 +68,46 @@ func (d *Daemon) agentOne(req Request) Response {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	if _, err := d.runningMachine(); err != nil {
+	slot, err := d.runningMachine()
+	if err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
+	if slot.reverse == nil {
+		return Response{OK: false, Error: "this machine has no reverse agent listener; it was " +
+			"launched without the agent channel"}
+	}
 
-	port := agentDefaultPort
 	timeout := 120 * time.Second
 	if req.TimeoutSec > 0 {
 		timeout = time.Duration(req.TimeoutSec) * time.Second
 	}
-	// THE SOCKET TIMEOUT IS THE WHOLE BUDGET, NOT A PER-OPERATION ONE. `/exec` on a guest can run a
-	// slow command (`ver` is instant, but a future caller may run something that is not), and the
-	// client's own timeout is the one that decides how long to wait - this must not cut it short.
-	addr := net.JoinHostPort(agentGuestIP, fmt.Sprint(port))
-	client := &http.Client{Timeout: timeout}
 
-	var body io.Reader
-	method := http.MethodGet
-	if strings.TrimSpace(req.AgentBody) != "" {
-		method = http.MethodPost
-		body = strings.NewReader(req.AgentBody)
-	}
-	httpReq, err := http.NewRequest(method, "http://"+addr+path, body)
-	if err != nil {
-		return Response{OK: false, Error: fmt.Sprintf("agent %s: %v", path, err)}
-	}
-	if method == http.MethodPost {
-		httpReq.Header.Set("Content-Type", "application/json")
-	}
-	// THE TOKEN IS THE CALLER'S, NOT THE DAEMON'S. A guest launched with `-token` refuses a request
-	// without `X-Agent-Token`; the caller that knows the token passes it on the request and this
-	// proxy forwards the header unchanged. The daemon holding no secret is the same rule `ssh`
-	// follows: it is not a store of credentials.
-	if t := req.AgentToken; t != "" {
-		httpReq.Header.Set("X-Agent-Token", t)
-	}
+	switch path {
+	case "/healthz":
+		if err := agentPing(slot.reverse); err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("agent healthz: %v", err)}
+		}
+		return Response{OK: true, Output: `{"ok":true}`, Status: 200}
 
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return Response{OK: false, Error: fmt.Sprintf("agent %s at %s: %v. The guest must be running "+
-			"easyvm-agent (see its README: one static binary, started at boot); nothing else on that "+
-			"port answers this API", path, addr, err)}
+	case "/info":
+		out, err := agentInfoString(slot.reverse)
+		if err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("agent info: %v", err)}
+		}
+		return Response{OK: true, Output: out, Status: 200}
+
+	case "/exec":
+		shell, argv, perr := parseExecBody(req.AgentBody)
+		if perr != nil {
+			return Response{OK: false, Error: perr.Error()}
+		}
+		code, out, err := agentExec(slot.reverse, shell, argv, timeout)
+		if err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("agent exec: %v", err)}
+		}
+		return Response{OK: true, Output: out, Status: code}
 	}
-	defer resp.Body.Close()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	// A NON-2xx IS STILL AN ANSWER, NOT A TRANSPORT FAILURE: `/exec` answers 200 with a non-zero
-	// `code` field, and a 403 is "wrong or missing token" - both are facts the caller reads.
-	return Response{OK: true, Output: string(out), Status: resp.StatusCode}
+	return Response{OK: false, Error: fmt.Sprintf("`agent` does not serve %q over the reverse "+
+		"protocol; it serves /healthz, /info and /exec (the easyvm-agent v1 ops are ping, info, exec, "+
+		"job, kill, file.get, file.put, shutdown)", path)}
 }

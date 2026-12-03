@@ -1,16 +1,16 @@
 package daemon
 
-// THE easyvm-agent PROTOCOL, AS A HOST-SIDE CLIENT.
+// THE easyvm-agent PROTOCOL, AS A HOST-SIDE CLIENT - OVER A REVERSE CONNECTION.
 //
-// = WHY, IN ONE PARAGRAPH ===============================================================
+// = THE DIRECTION, BECAUSE THE PIPELINE IS NAT-ONLY ======================================
 //
-// A Windows guest has no sshd and no qemu-guest-agent, so commands reach it through easyvm-agent.
-// That agent used to be HTTP on the tap network (172.30.0.2:47590) - whose boundary is "whoever can
-// route to that port": the whole 172.30.0.0/24 plus every process in the guest. Measuring that was
-// enough to reject it. easyvm-agent now also speaks ITS OWN protocol over a VIRTIO-SERIAL PORT, whose
-// guest side is a device object and whose host side is this daemon's unix socket - so nothing on a
-// network can reach `exec`, and the boundary is a file permission, which is what qemu-guest-agent's
-// boundary is too.
+// The daemon does NOT dial the guest. Under NAT nothing can open a connection INTO the guest without
+// a per-port DNAT, and the two old shapes both fought that: the HTTP agent dialled `172.30.0.2:47590`
+// (inbound, which real NAT blocks), and the virtio-serial agent needed a qemu chardev (no NAT, but
+// also no driver on macOS/illumos and slow on serial). So the guest's easyvm-agent DIALS OUT to the
+// daemon at boot - an ordinary outbound connection NAT forwards - and the daemon accepts it on its
+// bridge listener (see reverse.go). This file is the client half that speaks over THAT accepted
+// connection.
 //
 // = THE PROTOCOL, AND WHY IT IS NOT QGA's ===============================================
 //
@@ -26,14 +26,10 @@ package daemon
 // finishes. QGA instead returns a pid and makes the HOST poll, which spends the host's timeout budget
 // re-asking a question the guest already knows the answer to.
 //
-// THE SOCKET IS THE SAME ONE QEMU ALREADY SERVES for virtio-serial
-//
-//	-chardev socket,id=agent0,path=agent.sock,server=on,wait=off
-//	-device virtio-serial
-//	-device virtserialport,chardev=agent0,name=org.easyvm.agent.0
-//
-// so a leg that already attaches a virtio-serial port gets this for free, and both agents can coexist
-// on one guest (`org.easyvm.agent.0` vs qemu-guest-agent's `org.qemu.guest_agent.0`).
+// THE CONNECTION ARRIVES ONCE AND IS KEPT (reverse.go owns it). A caller does NOT dial: it takes the
+// current *agentConn from the machine's reverseAgent and sends frames on it. A guest whose agent
+// restarts opens a new connection, which replaces the old one, so a caller that finds the connection
+// broken re-fetches it rather than holding a dead socket.
 
 import (
 	"bufio"
@@ -52,7 +48,8 @@ const agentProtoVersion = 1
 // agentMaxFrame mirrors the guest's limit; a reply bigger than this is refused on both sides.
 const agentMaxFrame = 64 << 20
 
-// agentConn is one dialled connection to the guest's agent.
+// agentConn is one connection to the guest's agent - an ACCEPTED reverse connection (reverse.go) or,
+// in tests, a pipe standing in for one.
 type agentConn struct {
 	conn net.Conn
 	in   *bufio.Reader
@@ -77,27 +74,18 @@ type agentReply struct {
 	Error *agentError     `json:"error"`
 }
 
-// agentDial connects to the virtio-serial socket and pings it.
+// agentConnFromSlot returns the machine's live reverse-agent connection, waiting up to `timeout` for
+// the guest to (re)connect. It is the reverse channel's replacement for `agentDial`: the daemon does
+// not dial, it takes the connection the guest opened (reverse.go).
 //
-// PING FIRST, FOR THE SAME REASON qgaDial does: qemu creates the unix socket whether or not anything
-// in the guest ever opened its end, so a successful `connect` proves the HOST side exists and nothing
-// about the guest.
-func agentDial(sock, token string, timeout time.Duration) (*agentConn, error) {
-	conn, err := net.DialTimeout("unix", sock, 10*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("connecting to the guest agent at %s: %w. The socket exists whether "+
-			"or not an agent opened the guest side, so this says the GUEST has none running on "+
-			"org.easyvm.agent.0", sock, err)
+// A CALLER MAY HAVE TO WAIT, AND SHOULD: the guest's agent connects at boot, so a request that
+// arrives a moment early is "not up yet", not a failure. `waitConn` polls for exactly that reason.
+func agentConnFromSlot(slot *machineSlot, timeout time.Duration) (*agentConn, error) {
+	if slot == nil || slot.reverse == nil {
+		return nil, fmt.Errorf("this machine has no reverse agent listener; it was launched " +
+			"without the agent channel")
 	}
-	c := &agentConn{conn: conn, in: bufio.NewReader(conn), auth: token}
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	if _, err := c.call("ping", nil, 15*time.Second); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("the agent at %s does not answer `ping`: %w. The socket is open on "+
-			"the host side, so this is the GUEST's agent: not installed, not running, or busy",
-			sock, err)
-	}
-	return c, nil
+	return slot.reverse.waitConn(timeout)
 }
 
 func (c *agentConn) Close() error { return c.conn.Close() }
@@ -212,12 +200,14 @@ func agentInfoOf(c *agentConn) (agentInfo, error) {
 // IT IS `exec` + `job{"wait":true}`, NOT A POLL LOOP. The wait is a blocking read on the socket, so an
 // idle host costs one connection and no wakeups, and the command's own duration is bounded by the
 // caller's timeout rather than by a poll interval.
-func agentExec(sock, token string, shell string, argv []string, timeout time.Duration) (int, string, error) {
-	c, err := agentDial(sock, token, timeout)
+func agentExec(r *reverseAgent, shell string, argv []string, timeout time.Duration) (int, string, error) {
+	c, err := r.waitConn(timeout)
 	if err != nil {
 		return 0, "", err
 	}
-	defer c.Close()
+	// DO NOT CLOSE THE CONNECTION: the reverse channel is OURS and long-lived. Closing it here would
+	// tear down the machine's only agent channel after one command. The guest replaces it only when
+	// its own agent restarts.
 
 	body := map[string]any{}
 	if len(argv) > 0 {
@@ -256,24 +246,27 @@ func agentExec(sock, token string, shell string, argv []string, timeout time.Dur
 	}
 	return done.Code, done.Stdout + done.Stderr, nil
 }
-// agentPing dials, pings and closes. A successful dial already pinged, so reaching here is the
-// answer - the same shape as qgaPing.
-func agentPing(sock, token string) error {
-	c, err := agentDial(sock, token, 20*time.Second)
-	if err != nil {
-		return err
+
+// agentPing reports whether the guest's reverse channel has a live agent. The connection is already
+// pinged when accepted (reverse.go checks it before adopting), so the presence of a connection IS
+// the answer.
+func agentPing(r *reverseAgent) error {
+	if r == nil {
+		return fmt.Errorf("this machine has no reverse agent listener")
 	}
-	return c.Close()
+	if c := r.conn(); c != nil {
+		return nil
+	}
+	return fmt.Errorf("the guest agent has not connected yet")
 }
 
 // agentInfoString is `info` as one JSON line, so `/api/command {"command":"qga","text":"info"}`
 // answers with the same shape whichever agent replied.
-func agentInfoString(sock, token string) (string, error) {
-	c, err := agentDial(sock, token, 20*time.Second)
+func agentInfoString(r *reverseAgent) (string, error) {
+	c, err := r.waitConn(20 * time.Second)
 	if err != nil {
 		return "", err
 	}
-	defer c.Close()
 	info, err := agentInfoOf(c)
 	if err != nil {
 		return "", err

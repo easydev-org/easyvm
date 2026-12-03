@@ -146,9 +146,19 @@ func (d *Daemon) probeOnce() {
 	}
 
 	qgaUp := false
-	if sock := filepath.Join(d.work, "qga.sock"); fileExistsDaemon(sock) {
-		if qgaPing(sock) == nil {
+	// THE REVERSE AGENT FIRST: under NAT-only the guest dials the daemon at boot, and that accepted
+	// connection is the standard channel. A live connection there means the agent is up.
+	if slot, phase := d.slot(); slot != nil && phase == slotRunning && slot.reverse != nil {
+		if agentPing(slot.reverse) == nil {
 			qgaUp = true
+		}
+	}
+	// FALL BACK TO QGA on the old socket, for a guest whose bootstrap still installs qemu-guest-agent.
+	if !qgaUp {
+		if sock := filepath.Join(d.work, "qga.sock"); fileExistsDaemon(sock) {
+			if qgaPing(sock) == nil {
+				qgaUp = true
+			}
 		}
 	}
 	d.lastProbe.set(&sshUp, &qgaUp)
