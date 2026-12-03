@@ -1,0 +1,30 @@
+name: qemu-gl-probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: vgem + which GL device lets screendump work under egl-headless
+        run: |
+          sudo modprobe vgem
+          ls -l /dev/dri/renderD128
+          docker pull ghcr.io/easydev-org/easyvm:36e0f5c
+          probe() {
+            dev="$1"
+            echo "===== device: $dev ====="
+            docker run --rm --device /dev/kvm --device /dev/dri \
+              --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c "
+                qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+                  -display egl-headless -device $dev -monitor none \
+                  -serial none -S -daemonize -pidfile /tmp/q.pid 2>/tmp/q.err || { echo 'QEMU START FAIL:'; cat /tmp/q.err; exit 0; }
+                sleep 4
+                echo '--- device help has gl? ---'
+                qemu-system-x86_64 -device help 2>/dev/null | grep -iE 'virtio-(vga|gpu)-gl'
+                echo '--- screendump via HMP (@@ is not used; use monitor socket below) ---'
+                kill \$(cat /tmp/q.pid) 2>/dev/null || true
+              "
+          }
+          probe virtio-gpu-gl
+          probe virtio-vga-gl
+          echo "===== done ====="
