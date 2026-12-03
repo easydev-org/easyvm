@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: vgem + real screendump test for both GL devices
+      - name: vgem + screendump via python over HMP for both GL devices
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
@@ -13,17 +13,22 @@ jobs:
             dev="$1"
             echo "===== device: $dev ====="
             docker run --rm --device /dev/kvm --device /dev/dri \
-              --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c "
-                qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-                  -display egl-headless -device $dev -serial none \
-                  -monitor unix:/tmp/mon.sock,server=on,wait=off \
-                  -daemonize -pidfile /tmp/q.pid 2>/tmp/q.err || { echo STARTFAIL; cat /tmp/q.err; exit 0; }
-                sleep 3
-                # HMP screendump over the monitor socket
-                printf 'screendump /tmp/shot.ppm\nquit\n' | socat - UNIX-CONNECT:/tmp/mon.sock 2>/tmp/mon.err || cat /tmp/mon.err
-                sleep 2
-                if [ -f /tmp/shot.ppm ]; then echo \"SCREENDUMP OK size=\$(stat -c %s /tmp/shot.ppm)\"; head -c 20 /tmp/shot.ppm | tr -d '\0'; else echo 'SCREENDUMP: no file'; fi
-                kill \$(cat /tmp/q.pid) 2>/dev/null || true
+              --entrypoint python3 ghcr.io/easydev-org/easyvm:36e0f5c -c "
+          import socket, subprocess, time, os, sys
+          dev='$dev'
+          p=subprocess.Popen(['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512','-display','egl-headless','-device',dev,'-serial','none','-monitor','unix:/tmp/mon.sock,server=on,wait=off'], stderr=open('/tmp/q.err','w'))
+          time.sleep(4)
+          try:
+              s=socket.socket(socket.AF_UNIX); s.connect('/tmp/mon.sock'); s.settimeout(5)
+              s.sendall(b'screendump /tmp/shot.ppm\n'); time.sleep(2)
+              print('monitor reply:', s.recv(4096)[:120])
+          except Exception as e:
+              print('monitor error:', e)
+          p.terminate()
+          if os.path.exists('/tmp/shot.ppm'):
+              print('SCREENDUMP OK size', os.path.getsize('/tmp/shot.ppm'), open('/tmp/shot.ppm','rb').read(15))
+          else:
+              print('SCREENDUMP NO FILE; qemu stderr:', open('/tmp/q.err').read()[-300:])
               "
           }
           probe virtio-gpu-gl
