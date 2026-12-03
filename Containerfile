@@ -144,6 +144,11 @@ RUN set -eux; \
         libaio1t64 liburing2 libssh-4 libepoxy0 libdrm2 libgbm1 libnuma1 libncursesw6 \
         libglib2.0-0t64 libpixman-1-0 libzstd1 libseccomp2 libslirp0 libcapstone5 \
         libgnutls30t64 libp11-kit0 libtasn1-6 libjpeg62-turbo libpng16-16t64 \
+        # MESA SOFTWARE GL, FOR virtio-gpu-gl ON A GPU-LESS RUNNER. `libgl1-mesa-dri` is what provides
+        # the llvmpipe/swrast DRI driver and `libegl1` the EGL entry point virglrenderer dlopens. Without
+        # these, `egl-headless` has no renderer and the guest gets no render node - the exact failure
+        # the qemu-virgl work exists to fix. These are the RUNTIME libs, not -dev.
+        libgl1-mesa-dri libegl1 libgl1 \
     ; \
 
     # THE PINNED qemu, FROM A DATED SNAPSHOT RATHER THAN FROM trixie.
@@ -189,6 +194,19 @@ RUN set -eux; \
 COPY --from=qemu-virgl /opt/qemu-virgl/ /opt/qemu-virgl/
 ENV PATH=/opt/qemu-virgl/bin:$PATH \
     LD_LIBRARY_PATH=/opt/qemu-virgl/lib:/opt/qemu-virgl/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
+# = SOFTWARE GL BY DEFAULT, SO virtio-gpu-gl WORKS ON A GPU-LESS RUNNER ==================
+#
+# `-device virtio-gpu-gl -display egl-headless` needs an EGL implementation. A GitHub Actions
+# `services:` container has NO /dev/dri and a runner has no GPU, so the only EGL is MESA's llvmpipe
+# (pure CPU) via the surfaceless platform. These are BAKED IN because a GH Actions `services:` block
+# cannot set `env:` on the daemon - the image is the only place the daemon's environment can live.
+# They are harmless when GL is unused (a console guest never opens a GL context), and they are what
+# makes virtio-gpu-gl yield a render node HEADLESS. LIBGL_ALWAYS_SOFTWARE forces llvmpipe even if a
+# GPU is present, which is what makes the render deterministic across runners.
+ENV LIBGL_ALWAYS_SOFTWARE=1 \
+    GALLIUM_DRIVER=llvmpipe \
+    MESA_LOADER_DRIVER_OVERRIDE=llvmpipe \
+    EGL_PLATFORM=surfaceless
 # A FRESH ldconfig entry, so a dlopen of the bundled virglrenderer/EGL libraries finds them too.
 RUN set -eux; \
     echo "/opt/qemu-virgl/lib" > /etc/ld.so.conf.d/qemu-virgl.conf; \
