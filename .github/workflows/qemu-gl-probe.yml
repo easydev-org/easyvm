@@ -5,17 +5,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: what display backends does our qemu have (dbus? spice? gtk? egl-headless?)
+      - name: does -display dbus,gl=on accept GL and start with virtio-gpu-gl
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
           docker run --rm --device /dev/kvm --device /dev/dri \
             --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
-              echo "=== -display help ==="
-              qemu-system-x86_64 -display help 2>&1 || true
-              echo "=== full -help display section ==="
-              qemu-system-x86_64 -help 2>&1 | grep -iE "display|vnc|spice|dbus|gtk|sdl|egl" | head -40
-              echo "=== strings: gl screendump / dbus display support ==="
-              strings /opt/qemu-virgl/bin/qemu-system-x86_64 2>/dev/null | grep -iE "dbus-display|egl-headless|screendump|GL screendump|display-reload" | sort -u | head
+              export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR
+              echo "=== A: -display dbus,gl=on ==="
+              timeout 6 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+                -display dbus,gl=on -device virtio-gpu-gl -serial none 2>&1 | head -8; echo "rcA=$?"
+              echo "=== B: -display dbus (no gl) ==="
+              timeout 6 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+                -display dbus -device virtio-vga -serial none 2>&1 | head -8; echo "rcB=$?"
+              echo "=== dbus-daemon present? qemu-dbus tools? ==="
+              command -v dbus-daemon dbus-run-session 2>&1 || echo "no dbus-daemon"
             '
           echo "===== done ====="
