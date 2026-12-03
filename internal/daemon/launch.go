@@ -292,15 +292,32 @@ func (d *Daemon) qgaOne(req Request) Response {
 	if _, err := d.runningMachine(); err != nil {
 		return Response{OK: false, Error: err.Error()}
 	}
+	// = TWO AGENTS, ONE SOCKET, AND THE DAEMON PICKS ==================================
+	//
+	// qemu serves ONE virtio-serial port per `-chardev socket,...` line, and both agents attach to
+	// it under DIFFERENT port names: qemu-guest-agent opens `org.qemu.guest_agent.0`, easyvm-agent
+	// opens `org.easyvm.agent.0`. Whichever the guest is running is the one that answers, and its
+	// protocol is the one that works.
+	//
+	// SO EACH OP TRIES THE easyvm-agent PROTOCOL FIRST (length-prefixed frames, a job that blocks on
+	// the guest) AND FALLS BACK TO QGA (newline JSON, poll a pid). The first call that succeeds is
+	// the agent that is there; a guest with neither reports the QGA error, which names the socket.
 	sock := filepath.Join(d.work, "qga.sock")
+	auth := req.AgentToken
 	fields := strings.Fields(req.Text)
 	switch fields[0] {
 	case "ping":
+		if err := agentPing(sock, auth); err == nil {
+			return Response{OK: true, Output: "ok (easyvm-agent)\n"}
+		}
 		if err := qgaPing(sock); err != nil {
 			return Response{OK: false, Error: fmt.Sprintf("qga ping: %v", err)}
 		}
-		return Response{OK: true, Output: "ok\n"}
+		return Response{OK: true, Output: "ok (qemu-guest-agent)\n"}
 	case "info":
+		if out, err := agentInfoString(sock, auth); err == nil {
+			return Response{OK: true, Output: out}
+		}
 		out, err := qgaInfo(sock)
 		if err != nil {
 			return Response{OK: false, Error: fmt.Sprintf("qga info: %v", err)}
@@ -332,7 +349,14 @@ func (d *Daemon) qgaOne(req Request) Response {
 		if slot, _ := d.slot(); driverOS(slot.driver) == "windows" {
 			argv = []string{"cmd.exe", "/c", line}
 		}
-		code, out, err := qgaExec(sock, argv, 120*time.Second)
+		// THE easyvm-agent PROTOCOL FIRST: it runs the line through the guest's own shell, so it
+		// takes the LINE and not argv, and its answer arrives in one blocking round trip.
+		code, out, err := agentExec(sock, auth, line, nil, 120*time.Second)
+		if err != nil {
+			// NOT THERE? Then the guest may be running qemu-guest-agent instead, and that path is
+			// unchanged.
+			code, out, err = qgaExec(sock, argv, 120*time.Second)
+		}
 		if err != nil {
 			return Response{OK: false, Error: fmt.Sprintf("qga exec: %v", err)}
 		}
