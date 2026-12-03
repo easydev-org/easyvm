@@ -5,21 +5,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: vkms ALONE -> renderD? then vgem ALONE -> renderD? then qemu
+      - name: vkms vs vgem renderD, inside privileged container with host modules
         run: |
-          echo "== kernel: $(uname -r) =="
-          echo "===== vkms only ====="
-          sudo modprobe vkms 2>&1 && echo "vkms loaded" || echo "vkms unavailable"
-          ls -l /dev/dri/ 2>&1
-          echo "renderD after vkms: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
-          sudo modprobe -r vkms 2>/dev/null || true
-          echo "===== vgem only ====="
-          sudo modprobe vgem 2>&1 && echo "vgem loaded" || echo "vgem unavailable"
-          ls -l /dev/dri/ 2>&1
-          echo "renderD after vgem: $(ls /dev/dri/renderD* 2>/dev/null || echo NONE)"
-          echo "===== qemu with whatever renderD exists ====="
+          echo "host kernel: $(uname -r)"
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          timeout 12 docker run --rm --entrypoint /opt/qemu-virgl/bin/qemu-system-x86_64 \
-            --device /dev/kvm --device /dev/dri ghcr.io/easydev-org/easyvm:36e0f5c \
-            -machine microvm,accel=kvm,pcie=on -m 512 -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | tail -6 || echo "exit=$? (124=GOOD)"
+          run() {
+            local mod="$1"
+            docker run --rm --privileged --device /dev/kvm \
+              -v /lib/modules:/lib/modules:ro \
+              --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c "
+                (command -v modprobe >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq kmod >/dev/null 2>&1))
+                echo '--- modprobe $mod ---'
+                modprobe $mod 2>&1 && echo loaded || echo 'FAILED'
+                echo -n 'renderD: '; ls /dev/dri/renderD* 2>/dev/null || echo NONE
+                echo -n 'cards:   '; ls /dev/dri/card* 2>/dev/null || echo NONE
+                echo '--- qemu with egl-headless ---'
+                timeout 10 /opt/qemu-virgl/bin/qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+                  -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | tail -4 || echo \"exit=\$? (124=stayed up=GOOD)\"
+              "
+          }
+          echo "===== vkms ====="; run vkms
+          echo "===== vgem ====="; run vgem
           echo "===== done ====="
