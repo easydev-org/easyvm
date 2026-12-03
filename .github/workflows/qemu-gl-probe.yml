@@ -5,15 +5,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: can a PRIVILEGED container modprobe vgem (load on host) and use it?
+      - name: host modprobe vgem, then container gets renderD and qemu GL runs
         run: |
+          sudo modprobe vgem && echo "host modprobe vgem OK"
+          ls -l /dev/dri/
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          echo "===== privileged: modprobe vgem inside, then qemu ====="
-          timeout 20 docker run --rm --privileged --device /dev/kvm \
-            --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
-              modprobe vgem 2>&1 && echo "modprobe vgem OK" || echo "modprobe FAILED"
-              ls -l /dev/dri/ 2>&1
-              timeout 8 /opt/qemu-virgl/bin/qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-                -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | head -6 || echo "exit=$?"
-            ' 2>&1 || echo "outer exit=$?"
+          echo "===== container + /dev/dri, qemu virtio-gpu-gl ====="
+          timeout 15 docker run --rm --entrypoint /opt/qemu-virgl/bin/qemu-system-x86_64 \
+            --device /dev/kvm --device /dev/dri \
+            ghcr.io/easydev-org/easyvm:36e0f5c \
+            -machine microvm,accel=kvm,pcie=on -m 512 \
+            -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 || echo "exit=$? (124=timeout=qemu stayed up=GOOD)"
           echo "===== done ====="
