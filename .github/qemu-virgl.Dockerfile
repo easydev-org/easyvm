@@ -126,7 +126,7 @@ FROM debian:trixie-slim AS toolchain
 RUN set -eux; apt-get update; \
     apt-get -y --no-install-recommends install \
         ca-certificates \
-        libaio1t64 liburing2 libssh-4 libepoxy0 libdrm2 libgbm1 \
+        libaio1t64 liburing2 libssh-4 libepoxy0 libdrm2 libgbm1 libnuma1 libncursesw6 \
         libglib2.0-0t64 libpixman-1-0 libzstd1 libseccomp2 libslirp0 libcapstone5 \
         libgnutls30t64 libp11-kit0 libtasn1-6 libjpeg62-turbo libpng16-16t64; \
     rm -rf /var/lib/apt/lists/*
@@ -147,7 +147,8 @@ RUN set -eux; \
     echo "/opt/qemu-virgl/lib/x86_64-linux-gnu" >> /etc/ld.so.conf.d/q.conf; \
     ldconfig; \
     export LD_LIBRARY_PATH=/opt/qemu-virgl/lib:/opt/qemu-virgl/lib/x86_64-linux-gnu; \
-    echo "=== ldd ==="; ldd /opt/qemu-virgl/bin/qemu-system-x86_64 | grep -iE "virgl|not found" || true; \
+    echo "=== ldd (full) ==="; ldd /opt/qemu-virgl/bin/qemu-system-x86_64 || true; \
+    ldd /opt/qemu-virgl/bin/qemu-system-x86_64 | grep -q "not found" && { echo "=== MISSING RUNTIME LIBS ABOVE ==="; exit 1; } || true; \
     echo "=== devices with gl ==="; /opt/qemu-virgl/bin/qemu-system-x86_64 -device help 2>&1 | grep -iE "virtio-(vga|gpu)-gl" || { echo "NO gl devices"; exit 1; }; \
     /opt/qemu-virgl/bin/qemu-system-x86_64 -cpu help 2>&1 | grep -q Skylake-Client-v4 || { echo "no skylake cpu"; exit 1; }
 

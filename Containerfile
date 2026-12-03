@@ -141,7 +141,7 @@ RUN set -eux; \
         # needed libaio1t64, liburing2, libssh-4, libepoxy0, libdrm2, libgbm1 and the GL stack; a
         # runtime image without them cannot load qemu at all, so virtio-gpu-gl never registers. This
         # base is the same debian:trixie-slim the qemu was built against, so the sonames match.
-        libaio1t64 liburing2 libssh-4 libepoxy0 libdrm2 libgbm1 \
+        libaio1t64 liburing2 libssh-4 libepoxy0 libdrm2 libgbm1 libnuma1 libncursesw6 \
         libglib2.0-0t64 libpixman-1-0 libzstd1 libseccomp2 libslirp0 libcapstone5 \
         libgnutls30t64 libp11-kit0 libtasn1-6 libjpeg62-turbo libpng16-16t64 \
     ; \
