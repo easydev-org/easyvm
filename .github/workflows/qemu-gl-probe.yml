@@ -5,16 +5,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: software DRM on the runner
+      - name: which module gives renderD, and does qemu egl-headless work with it
         run: |
-          echo "=== /dev/dri before ==="; ls -la /dev/dri || echo none
-          sudo modprobe vgem || echo "vgem no"
-          sudo modprobe vkms || echo "vkms no"
-          echo "=== /dev/dri after ==="; ls -la /dev/dri || echo none
-          echo "=== renderD ==="; ls /dev/dri/renderD* || echo "no renderD"
-      - name: qemu egl-headless in the image (host /dev/dri if any)
-        run: |
-          if [ -e /dev/dri ]; then DEV="--device /dev/dri"; else DEV=""; fi
-          docker run --rm --device /dev/kvm $DEV ghcr.io/easydev-org/easyvm:36e0f5c \
-            qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-            -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | head -10 || true
+          echo "=== vgem ==="; sudo modprobe vgem 2>&1 || echo "vgem no"; ls /dev/dri/ 2>&1
+          echo "=== vkms ==="; sudo modprobe vkms 2>&1 || echo "vkms no"; ls /dev/dri/ 2>&1
+          echo "=== renderD ==="; ls /dev/dri/renderD* 2>&1 || echo "no renderD"
+          sudo chmod 666 /dev/dri/renderD* 2>/dev/null || true
+          echo "===== qemu egl-headless WITH the render node ====="
+          docker run --rm --device /dev/kvm --device /dev/dri \
+            ghcr.io/easydev-org/easyvm:36e0f5c \
+            sh -c 'qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | head -15; echo "done"' || true
