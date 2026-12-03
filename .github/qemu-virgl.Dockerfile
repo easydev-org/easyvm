@@ -63,10 +63,16 @@ RUN set -eux; \
 # THE VIRGL WE JUST BUILT, plus its headers, so `--enable-virglrenderer` links against OUR copy.
 COPY --from=virgl /virgl-root/ /virgl-root/
 RUN set -eux; \
+    # THE HEADERS GO TO /usr/include, PRESERVING THE `virgl/` SUBDIR - qemu compiles with
+    # `-I/usr/include/virgl` and includes `<virglrenderer.h>`, so the header MUST land at
+    # /usr/include/virgl/virglrenderer.h. MEASURED: copying to /usr/local/include gave
+    # `fatal error: virglrenderer.h: No such file or directory` at virtio-gpu-gl.c.
+    cp -a /virgl-root/usr/include/. /usr/include/ 2>/dev/null || true; \
     cp -a /virgl-root/usr/lib/x86_64-linux-gnu/*.so* /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true; \
-    cp -a /virgl-root/usr/include/* /usr/local/include/ 2>/dev/null || true; \
     cp -a /virgl-root/usr/lib/x86_64-linux-gnu/pkgconfig/*.pc /usr/lib/x86_64-linux-gnu/pkgconfig/ 2>/dev/null || true; \
-    ldconfig
+    ldconfig; \
+    # PROVE the header is where qemu will look, before the compile gets that far.
+    test -f /usr/include/virgl/virglrenderer.h || { echo "virglrenderer.h NOT at /usr/include/virgl"; find /virgl-root -name virglrenderer.h; exit 1; }
 
 # THE DEV PACKAGES qemu's configure probes. Kept to what is REQUIRED plus the GL/virgl set; the
 # optional ones (pulse/brlapi/xen/snappy/lzo) are dropped so a missing-or-renamed Debian package cannot
