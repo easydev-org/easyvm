@@ -199,9 +199,21 @@ func (d *Daemon) writeShareFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A SIZE CAP, BECAUSE THIS IS A SCRIPT AND NOT AN UPLOAD. 1 MiB is fifty times the largest
-	// seeder and refuses a request that would fill the runner's disk by accident.
-	const maxShareFile = 1 << 20
+	// A SIZE CAP, BECAUSE THIS IS A SCRIPT AND NOT AN UPLOAD - AND IT WAS 1 MiB, WHICH IS WHY A GUEST
+	// AGENT COULD NOT BE PUT THERE AT ALL.
+	//
+	// MEASURED on run 47045647599: `POST /shared/easyvm-agent-windows-amd64.exe` answered
+	//
+	//	HTTP Error 413: Request Entity Too Large
+	//
+	// because easyvm-agent is 5.3 MB - a static Go binary. The cap exists so a bug cannot fill the
+	// runner's disk, and 33 MiB does that just as well as 1 MiB while leaving room for the one file
+	// that is not a script: the guest agent, which a Windows leg fetches here because it has no
+	// qemu-guest-agent and the daemon's share is the only host path it can reach.
+	//
+	// IT IS STILL A CEILING, NOT "ANY SIZE": a caller that tries to stream a disk image through this
+	// endpoint is refused, which is the failure the original cap was written for.
+	const maxShareFile = 33 << 20
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxShareFile+1))
 	if err != nil {
 		http.Error(w, "reading the body: "+err.Error(), http.StatusBadRequest)
