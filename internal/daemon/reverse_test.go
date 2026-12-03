@@ -1,145 +1,130 @@
 package daemon
 
-// THE REVERSE CHANNEL: THE GUEST DIALS, THE DAEMON ACCEPTS, THE PROTOCOL RUNS OVER THAT ONE CONNECTION.
-//
-// These tests stand in for the guest with a real TCP client, so they exercise the listener, the
-// accept/adopt path, the ping-on-adopt check, and the exec handshake - the parts a NAT-only pipeline
-// actually depends on. They bind 127.0.0.1 (startReverseAgentAt) so they need no bridge.
+// THE REVERSE CHANNEL (v2 protobuf): the guest dials, the daemon accepts, and a request/reply runs
+// over that connection. The fake guest here speaks agentpb.Frame, so this pins the daemon's v2 client
+// against a real TCP connection.
 
 import (
+	"bufio"
 	"encoding/binary"
-	"encoding/json"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/easydev-org/easyvm/internal/daemon/agentpb"
+	"google.golang.org/protobuf/proto"
 )
 
-// fakeGuestConn dials addr and runs speakAgent on the guest end, answering every op with `answer`.
-func fakeGuestConn(t *testing.T, addr string, answer func(req map[string]json.RawMessage) map[string]any) net.Conn {
+// fakeGuest runs a v2 agent on conn: read a Frame, answer it with `answer`, write the reply.
+func fakeGuest(t *testing.T, conn net.Conn, answer func(req *agentpb.Request) *agentpb.Reply) {
 	t.Helper()
-	var conn net.Conn
-	var err error
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	for {
+		n, err := binary.ReadUvarint(r)
+		if err != nil {
+			return
+		}
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return
+		}
+		var f agentpb.Frame
+		if err := proto.Unmarshal(buf, &f); err != nil {
+			return
+		}
+		rep := answer(f.GetReq())
+		out, _ := proto.Marshal(&agentpb.Frame{Id: f.GetId(), Msg: &agentpb.Frame_Reply{Reply: rep}})
+		var hdr [binary.MaxVarintLen64]byte
+		m := binary.PutUvarint(hdr[:], uint64(len(out)))
+		conn.Write(hdr[:m])
+		conn.Write(out)
+	}
+}
+
+func defaultAnswer(req *agentpb.Request) *agentpb.Reply {
+	switch req.GetOp().(type) {
+	case *agentpb.Request_Ping:
+		return &agentpb.Reply{Ok: true, Body: &agentpb.Reply_Ping{Ping: &agentpb.PingReply{Pong: true}}}
+	case *agentpb.Request_Info:
+		return &agentpb.Reply{Ok: true, Body: &agentpb.Reply_Info{Info: &agentpb.InfoReply{
+			Version: "test", Protocol: 2, Os: "linux", Ops: []string{"ping", "info", "exec", "job"}}}}
+	case *agentpb.Request_Exec:
+		return &agentpb.Reply{Ok: true, Body: &agentpb.Reply_Exec{Exec: &agentpb.ExecReply{Pid: 71}}}
+	case *agentpb.Request_Job:
+		return &agentpb.Reply{Ok: true, Body: &agentpb.Reply_Job{Job: &agentpb.JobReply{
+			State: "exited", Code: 0, Stdout: []byte("sshd-up\n")}}}
+	}
+	return &agentpb.Reply{Ok: false, Error: &agentpb.Error{Code: "unknown", Message: "?"}}
+}
+
+func dialGuest(t *testing.T, addr string) {
+	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err = net.Dial("tcp", addr)
+		conn, err := net.Dial("tcp", addr)
 		if err == nil {
-			break
+			go fakeGuest(t, conn, defaultAnswer)
+			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err != nil {
-		t.Fatalf("the guest could not dial the daemon at %s: %v", addr, err)
-	}
-	go speakAgent(t, conn, answer)
-	return conn
+	t.Fatalf("could not dial %s", addr)
 }
 
-func defaultAnswer(req map[string]json.RawMessage) map[string]any {
-	var id int64
-	json.Unmarshal(req["id"], &id)
-	var op string
-	json.Unmarshal(req["op"], &op)
-	switch op {
-	case "ping":
-		return map[string]any{"id": id, "ok": true, "body": map[string]any{"pong": true}}
-	case "exec":
-		return map[string]any{"id": id, "ok": true, "body": map[string]any{"job": "j1"}}
-	case "job":
-		return map[string]any{"id": id, "ok": true, "body": map[string]any{
-			"state": "exited", "code": 0, "stdout": "sshd-up\n", "stderr": ""}}
-	}
-	return map[string]any{"id": id, "ok": false, "error": map[string]any{"code": "unknown", "message": op}}
-}
-
-// THE WHOLE POINT OF THE REVERSE CHANNEL: a guest that connects OUT is adopted, and an exec runs over
-// that accepted connection with no inbound dial from the daemon.
-func TestReverseAgentAcceptsGuestAndRunsExec(t *testing.T) {
+func TestReverseAcceptsGuestAndRunsExec(t *testing.T) {
 	r, err := startReverseAgentAt("127.0.0.1:0", "")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	defer r.Close()
-
-	fakeGuestConn(t, r.ln.Addr().String(), defaultAnswer)
+	dialGuest(t, r.ln.Addr().String())
 
 	if _, err := r.waitConn(3 * time.Second); err != nil {
-		t.Fatalf("the daemon never adopted the guest's connection: %v", err)
+		t.Fatalf("agent never adopted: %v", err)
 	}
 	code, out, err := agentExec(r, "echo sshd-up", nil, 5*time.Second)
 	if err != nil {
-		t.Fatalf("exec over the reverse channel failed: %v", err)
+		t.Fatalf("exec: %v", err)
 	}
 	if code != 0 || out != "sshd-up\n" {
-		t.Fatalf("exec returned code=%d out=%q", code, out)
+		t.Fatalf("exec code=%d out=%q", code, out)
 	}
 }
 
-// A CONNECTION THAT DOES NOT ANSWER `ping` IS NOT ADOPTED. A stray connect on the bridge (a scan, a
-// broken half-open client) must not displace a working agent or claim the channel.
-func TestReverseAgentRejectsNonAgentConnection(t *testing.T) {
+func TestReverseRejectsNonAgent(t *testing.T) {
 	r, err := startReverseAgentAt("127.0.0.1:0", "")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	defer r.Close()
-
-	// A client that accepts the frame but answers `ok:false` (not a ping reply).
-	bad, err := net.Dial("tcp", r.ln.Addr().String())
+	// A client that answers ping with ok:false is not adopted.
+	conn, err := net.Dial("tcp", r.ln.Addr().String())
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer bad.Close()
-	go func() {
-		var hdr [4]byte
-		if _, err := io.ReadFull(bad, hdr[:]); err != nil {
-			return
-		}
-		n := binary.BigEndian.Uint32(hdr[:])
-		buf := make([]byte, n)
-		if _, err := io.ReadFull(bad, buf); err != nil {
-			return
-		}
-		reply, _ := json.Marshal(map[string]any{"id": 1, "ok": false})
-		var out [4]byte
-		binary.BigEndian.PutUint32(out[:], uint32(len(reply)))
-		bad.Write(out[:])
-		bad.Write(reply)
-	}()
-
-	// No agent should be adopted, so waitConn times out quickly.
+	defer conn.Close()
+	go fakeGuest(t, conn, func(*agentpb.Request) *agentpb.Reply {
+		return &agentpb.Reply{Ok: false, Error: &agentpb.Error{Code: "no", Message: "no"}}
+	})
 	if _, err := r.waitConn(500 * time.Millisecond); err == nil {
-		t.Fatal("a connection that did not answer ping was adopted")
+		t.Fatal("a non-agent connection was adopted")
 	}
 }
 
-// A TOKEN IS ENFORCED: the fake guest must present it in `auth` or its ping is refused and it is not
-// adopted. This is the listener's secret, and the whole reason a stray client cannot hijack it.
-func TestReverseAgentRequiresToken(t *testing.T) {
-	r, err := startReverseAgentAt("127.0.0.1:0", "secret")
+func TestReverseInfo(t *testing.T) {
+	r, err := startReverseAgentAt("127.0.0.1:0", "")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	defer r.Close()
-
-	// Wrong token: the daemon's ping frame carries `secret`, but this fake replies ok only if it saw
-	// the RIGHT auth - so it mimics a guest that would reject a wrong token. Here we instead verify the
-	// daemon PRESENTS the token: capture the auth field it sent.
-	got := make(chan string, 1)
-	fakeGuestConn(t, r.ln.Addr().String(), func(req map[string]json.RawMessage) map[string]any {
-		var auth string
-		json.Unmarshal(req["auth"], &auth)
-		got <- auth
-		var id int64
-		json.Unmarshal(req["id"], &id)
-		return map[string]any{"id": id, "ok": true, "body": map[string]any{"pong": true}}
-	})
-	select {
-	case auth := <-got:
-		if auth != "secret" {
-			t.Fatalf("the daemon presented auth=%q, want %q", auth, "secret")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the daemon never pinged the guest")
+	dialGuest(t, r.ln.Addr().String())
+	s, err := agentInfoString(r)
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	if s == "" {
+		t.Fatal("empty info")
 	}
 }

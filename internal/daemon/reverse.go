@@ -27,13 +27,13 @@ package daemon
 // reason the HTTP transport was rejected.
 
 import (
-	"bufio"
 	"fmt"
 	"net"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/easydev-org/easyvm/internal/daemon/agentpb"
 	easyvmnet "github.com/easydev-org/easyvm/internal/net"
 )
 
@@ -94,14 +94,14 @@ func (r *reverseAgent) acceptLoop() {
 }
 
 func (r *reverseAgent) adopt(conn net.Conn) {
-	c := &agentConn{conn: conn, in: bufio.NewReader(conn), auth: r.token}
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if _, err := c.call("ping", nil, 15*time.Second); err != nil {
-		// NOT AN AGENT WE RECOGNISE. Close it; keep whatever working connection exists.
+	c := newAgentConn(conn, r.token)
+	// PING ON ADOPT: a connection that does not answer `ping` is not the agent (a stray connect on the
+	// bridge, a half-open client). Only a real agent displaces the current one.
+	if _, err := c.roundTrip(&agentpb.Request{Op: &agentpb.Request_Ping{Ping: &agentpb.PingRequest{}}},
+		15*time.Second); err != nil {
 		_ = conn.Close()
 		return
 	}
-	_ = conn.SetDeadline(time.Time{}) // no idle deadline: the channel waits for work
 	r.mu.Lock()
 	old := r.c
 	r.c = c
