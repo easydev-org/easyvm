@@ -68,20 +68,21 @@ RUN set -eux; \
     cp -a /virgl-root/usr/lib/x86_64-linux-gnu/pkgconfig/*.pc /usr/lib/x86_64-linux-gnu/pkgconfig/ 2>/dev/null || true; \
     ldconfig
 
+# THE DEV PACKAGES qemu's configure probes. Kept to what is REQUIRED plus the GL/virgl set; the
+# optional ones (pulse/brlapi/xen/snappy/lzo) are dropped so a missing-or-renamed Debian package cannot
+# fail the build - qemu's configure simply disables a feature we do not use. MEASURED: `libnettle-dev`
+# does not exist in trixie (it is `nettle-dev`), and one wrong name fails the whole apt transaction.
 RUN set -eux; \
     apt-get update; \
-    # The dev packages qemu's build probes. Kept broad on purpose - qemu's configure is picky and a
-    # missing optional header silently disables a feature. We care specifically about the GL/virgl set.
     apt-get -y --no-install-recommends install \
-        libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev libaio-dev \
+        libglib2.0-dev libpixman-1-dev zlib1g-dev libaio-dev \
         libcapstone-dev libcap-ng-dev liburing-dev \
         libepoxy-dev libegl-dev libgbm-dev libdrm-dev \
-        libslirp-dev libseccomp-dev libvdeplug-dev \
-        libusb-1.0-0-dev libudev-dev libpmem-dev libnuma-dev \
-        libncurses-dev libbrlapi-dev libsasl2-dev libsnappy-dev liblzo2-dev \
-        libzstd-dev libssh-dev libgnutls28-dev libnettle-dev libtasn1-6-dev libp11-kit-dev \
-        libjpeg-dev libpng-dev libpulse-dev libasound2-dev \
-        libbpf-dev libxen-dev; \
+        libslirp-dev libseccomp-dev \
+        libudev-dev libnuma-dev \
+        libncurses-dev \
+        libzstd-dev libssh-dev libgnutls28-dev nettle-dev libtasn1-6-dev libp11-kit-dev \
+        libjpeg-dev libpng-dev; \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
