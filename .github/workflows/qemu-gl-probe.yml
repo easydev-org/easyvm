@@ -5,28 +5,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: egl-headless + rendernode, then QMP screendump png (GL readback?)
+      - name: vnc gl flag syntax + vnc help on qemu 11.1
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
-          docker run --rm --device /dev/kvm --device /dev/dri \
-            --entrypoint python3 ghcr.io/easydev-org/easyvm:36e0f5c -c "
-          import socket, subprocess, time, os
-          args=['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512',
-                '-display','egl-headless,rendernode=/dev/dri/renderD128','-device','virtio-gpu-gl','-serial','none',
-                '-qmp','unix:/tmp/qmp.sock,server=on,wait=off']
-          p=subprocess.Popen(args, stderr=open('/tmp/q.err','w'))
-          time.sleep(4)
-          if not os.path.exists('/tmp/qmp.sock'):
-              print('NO START; stderr:', open('/tmp/q.err').read()[-500:]); raise SystemExit
-          s=socket.socket(socket.AF_UNIX); s.connect('/tmp/qmp.sock'); s.settimeout(6); s.recv(65536)
-          s.sendall(b'{\"execute\":\"qmp_capabilities\"}\n'); time.sleep(0.3); s.recv(65536)
-          for fmt in ('png','ppm'):
-              s.sendall((__import__('json').dumps({'execute':'screendump','arguments':{'filename':'/tmp/f.'+fmt,'format':fmt}})+'\n').encode())
-              time.sleep(2)
-              try: print(fmt,'reply:', s.recv(65536)[:150])
-              except Exception as e: print(fmt,'err',e)
-              print(fmt,'file:', os.path.getsize('/tmp/f.'+fmt) if os.path.exists('/tmp/f.'+fmt) else 'NONE')
-          p.terminate(); print('qemu stderr:', open('/tmp/q.err').read()[-300:])
-          "
+          docker run --rm --device /dev/kvm --device /dev/dri --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
+            echo "=== -vnc help ==="; qemu-system-x86_64 -vnc help 2>&1 | head -20
+            echo "=== try -display vnc=127.0.0.1:9,gl=on ==="
+            timeout 4 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 256 -display vnc=127.0.0.1:9,gl=on -device virtio-gpu-gl -serial none 2>&1 | head -5; echo "rc=$?"
+            echo "=== does binary reference vnc gl / CONFIG_VNC_GL / vnc-opengl ? ==="
+            strings /opt/qemu-virgl/bin/qemu-system-x86_64 2>/dev/null | grep -iE "vnc.*opengl|opengl.*vnc|vnc-gl|CONFIG_VNC_GL|egl.*vnc" | sort -u | head
+          '
           echo "===== done ====="
