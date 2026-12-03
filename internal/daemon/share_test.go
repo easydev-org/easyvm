@@ -451,13 +451,26 @@ func TestTheShareAcceptsAPostedScript(t *testing.T) {
 	for _, want := range []struct{ text, why string }{
 		{"func (d *Daemon) writeShareFile", "the writer must exist"},
 		{"http.MethodPost || r.Method == http.MethodPut", "POST and PUT both write; a caller may use either"},
-		{"os.WriteFile(full, body, 0o644)", "0644: the guest pipes it into a shell, it never needs +x"},
-		{"maxShareFile", "a script is not an upload - an unbounded body fills the runner's disk"},
+		{"os.Chmod(tmpName, 0o644)", "0644: the guest pipes it into a shell, it never needs +x"},
+		{"os.Rename(tmpName, full)", "the rename is the publish point: a GET never sees a prefix"},
+		{"io.Copy(tmp, r.Body)", "streamed: a large body costs RAM only in chunks"},
+		// THE CAP IS GONE ON PURPOSE. It was 1 MiB and it refused the 5.3 MB easyvm-agent, so a
+		// Windows leg died before it booted (run 47045647599, issue #16). This asserts it stays gone:
+		// a share is the host->guest FILE channel, not a scripts-only one.
+		{"maxShareFile", ""},
 		{"escapes the shared directory", "the writer must refuse traversal, as the reader does"},
 		{"dir = defaultShareDir()",
 			"a WRITE must not require a machine: the share is a host directory and the caller " +
 				"writes to it BEFORE the boot, so that the guest has something to fetch"},
 	} {
+		if want.why == "" {
+			// ABSENCE CHECK: this string must NOT be in the writer any more.
+			if strings.Contains(src, want.text) {
+				t.Fatalf("the share writer still has %q, which was removed on purpose (issue #16)",
+					want.text)
+			}
+			continue
+		}
 		if !strings.Contains(src, want.text) {
 			t.Fatalf("the share writer lost %q: %s", want.text, want.why)
 		}

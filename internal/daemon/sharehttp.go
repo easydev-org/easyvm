@@ -199,42 +199,73 @@ func (d *Daemon) writeShareFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A SIZE CAP, BECAUSE THIS IS A SCRIPT AND NOT AN UPLOAD - AND IT WAS 1 MiB, WHICH IS WHY A GUEST
-	// AGENT COULD NOT BE PUT THERE AT ALL.
+	// = THERE IS NO SIZE CAP, AND THAT IS THE POINT: THE SHARE IS A FILE CHANNEL ==========
 	//
-	// MEASURED on run 47045647599: `POST /shared/easyvm-agent-windows-amd64.exe` answered
+	// IT USED TO BE 1 MiB, with the comment "this is a script and not an upload". That was wrong on
+	// the facts: the share is the ONLY host->guest path for every leg. Linux legs put a complete
+	// `configuration.nix` here; the Windows legs put easyvm-agent (a 5.3 MB static Go binary) here,
+	// because a desktop guest has no qemu-guest-agent and no account. MEASURED on run 47045647599:
 	//
-	//	HTTP Error 413: Request Entity Too Large
+	//     urllib.error.HTTPError: HTTP Error 413: Request Entity Too Large
 	//
-	// because easyvm-agent is 5.3 MB - a static Go binary. The cap exists so a bug cannot fill the
-	// runner's disk, and 33 MiB does that just as well as 1 MiB while leaving room for the one file
-	// that is not a script: the guest agent, which a Windows leg fetches here because it has no
-	// qemu-guest-agent and the daemon's share is the only host path it can reach.
+	// and the leg died BEFORE IT BOOTED, because the agent could never be staged. See
+	// github.com/easydev-org/easyvm/issues/16.
 	//
-	// IT IS STILL A CEILING, NOT "ANY SIZE": a caller that tries to stream a disk image through this
-	// endpoint is refused, which is the failure the original cap was written for.
-	const maxShareFile = 33 << 20
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxShareFile+1))
+	// THE TWO THINGS A CAP WAS STANDING IN FOR ARE FIXED PROPERLY:
+	//
+	//   unbounded memory   -> STREAMED to a temp file, so a 2 GiB body costs 32 KiB of RAM
+	//   a half-written file -> WRITTEN TO `<name>.part`, fsynced, then RENAMED, so a reader never
+	//                          sees a truncated payload under the real name
+	//
+	// A DISK THAT IS ACTUALLY FULL is reported as 507 with the writer's own error, which is a fact
+	// about the host rather than a number invented here. A caller that wants a quota puts one on
+	// the directory; the serving code should not guess where that line is.
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(full)+".part-*")
 	if err != nil {
+		http.Error(w, "creating a temp file in the share: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	tmpName := tmp.Name()
+	// ANY FAILURE UNLINKS THE TEMP FILE: a `<...>.part-*` with no owner is garbage nobody cleans.
+	cleanup := func() { _ = os.Remove(tmpName) }
+
+	n, err := io.Copy(tmp, r.Body)
+	if err != nil {
+		tmp.Close()
+		cleanup()
 		http.Error(w, "reading the body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if len(body) > maxShareFile {
-		http.Error(w, fmt.Sprintf("the body is larger than %d bytes; the share holds scripts",
-			maxShareFile), http.StatusRequestEntityTooLarge)
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		cleanup()
+		http.Error(w, "flushing the body: "+err.Error(), http.StatusInsufficientStorage)
 		return
 	}
-
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		http.Error(w, "closing the body: "+err.Error(), http.StatusInsufficientStorage)
+		return
+	}
 	// 0644 AND NOT EXECUTABLE: the guest FETCHES and pipes it into a shell (`curl ... | sh`), so the
 	// file never needs the execute bit, and a share that is not executable is one less thing that can
 	// be run by mistake on the host.
-	if err := os.WriteFile(full, body, 0o644); err != nil {
-		http.Error(w, "writing "+full+": "+err.Error(), http.StatusInternalServerError)
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		cleanup()
+		http.Error(w, "setting the mode: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	log.Printf("easyvm: share: wrote %s (%d bytes), fetchable at %s%s", name, len(body), shareURL(0), name)
+	// THE RENAME IS THE PUBLISH POINT: a `GET` of `name` either finds the old file or the complete new
+	// one, never a prefix. This is why the temp file is a sibling - `rename` is only atomic within a
+	// filesystem.
+	if err := os.Rename(tmpName, full); err != nil {
+		cleanup()
+		http.Error(w, "publishing "+full+": "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	log.Printf("easyvm: share: wrote %s (%d bytes), fetchable at %s%s", name, n, shareURL(0), name)
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = fmt.Fprintf(w, `{"ok":true,"name":%q,"bytes":%d,"url":%q}`, name, len(body), shareURL(0)+name)
+	_, _ = fmt.Fprintf(w, `{"ok":true,"name":%q,"bytes":%d,"url":%q}`, name, n, shareURL(0)+name)
 }
 
 // ShareFile is the path of one file in the share, or an error that says why it is not there.
