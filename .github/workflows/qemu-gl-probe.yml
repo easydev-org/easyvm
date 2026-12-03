@@ -3,34 +3,19 @@ on: workflow_dispatch
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
-      - name: vgem + -vnc gl=on ALONE (no egl-headless) + virtio-gpu-gl, screendump?
+      - name: what display backends does our qemu have (dbus? spice? gtk? egl-headless?)
         run: |
           sudo modprobe vgem
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
           docker run --rm --device /dev/kvm --device /dev/dri \
-            --entrypoint python3 ghcr.io/easydev-org/easyvm:36e0f5c -c "
-          import socket, subprocess, time, os, json
-          # A: -vnc :0,gl=on as the ONLY display backend (no -display egl-headless)
-          args=['/opt/qemu-virgl/bin/qemu-system-x86_64','-machine','microvm,accel=kvm,pcie=on','-m','512',
-                '-vnc','127.0.0.1:5,gl=on','-device','virtio-gpu-gl','-serial','none',
-                '-qmp','unix:/tmp/qmp.sock,server=on,wait=off']
-          p=subprocess.Popen(args, stderr=open('/tmp/q.err','w'))
-          time.sleep(4)
-          if not os.path.exists('/tmp/qmp.sock'):
-              print('QEMU DID NOT START; stderr:', open('/tmp/q.err').read()[-500:]); raise SystemExit
-          s=socket.socket(socket.AF_UNIX); s.connect('/tmp/qmp.sock'); s.settimeout(6); s.recv(65536)
-          s.sendall(b'{\"execute\":\"qmp_capabilities\"}\n'); time.sleep(0.3); s.recv(65536)
-          s.sendall(b'{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"/tmp/f.png\",\"format\":\"png\"}}\n'); time.sleep(2.5)
-          try: print('screendump reply:', s.recv(65536)[:200])
-          except Exception as e: print('reply err', e)
-          # also test VNC banner + a FramebufferUpdate request would follow; banner proves the port
-          try:
-              v=socket.socket(); v.connect(('127.0.0.1',5905)); v.settimeout(4); print('VNC banner:', v.recv(12))
-          except Exception as e: print('VNC err', e)
-          p.terminate()
-          print('screendump file:', os.path.getsize('/tmp/f.png') if os.path.exists('/tmp/f.png') else 'NONE')
-          print('qemu stderr tail:', open('/tmp/q.err').read()[-300:])
-          "
+            --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
+              echo "=== -display help ==="
+              qemu-system-x86_64 -display help 2>&1 || true
+              echo "=== full -help display section ==="
+              qemu-system-x86_64 -help 2>&1 | grep -iE "display|vnc|spice|dbus|gtk|sdl|egl" | head -40
+              echo "=== strings: gl screendump / dbus display support ==="
+              strings /opt/qemu-virgl/bin/qemu-system-x86_64 2>/dev/null | grep -iE "dbus-display|egl-headless|screendump|GL screendump|display-reload" | sort -u | head
+            '
           echo "===== done ====="
