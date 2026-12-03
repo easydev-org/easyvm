@@ -5,14 +5,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: vgem render node + qemu egl-headless (pull first, then run)
+      - name: vgem render node + qemu egl-headless (entrypoint qemu, not easyvm)
         run: |
           sudo modprobe vgem
           ls -l /dev/dri/renderD128
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
           echo "===== qemu with vgem renderD ====="
-          timeout 15 docker run --rm --device /dev/kvm --device /dev/dri/renderD128 \
+          timeout 15 docker run --rm --entrypoint /opt/qemu-virgl/bin/qemu-system-x86_64 \
+            --device /dev/kvm --device /dev/dri/renderD128 \
             ghcr.io/easydev-org/easyvm:36e0f5c \
-            qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-              -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 || echo "exit=$?"
+            -machine microvm,accel=kvm,pcie=on -m 512 \
+            -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 || echo "exit=$?"
           echo "===== done ====="
