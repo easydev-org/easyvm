@@ -1,0 +1,24 @@
+name: qemu-gl-probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: privileged container + host /lib/modules -> modprobe vgem -> qemu GL
+        run: |
+          docker pull ghcr.io/easydev-org/easyvm:36e0f5c
+          echo "host modules dir:"; ls /lib/modules/
+          echo "===== privileged + host /lib/modules mount ====="
+          timeout 40 docker run --rm --privileged --device /dev/kvm \
+            -v /lib/modules:/lib/modules:ro -v /dev:/dev \
+            --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c '
+              (command -v modprobe || (apt-get update -qq && apt-get install -y -qq kmod >/dev/null 2>&1)) 
+              echo "modprobe: $(command -v modprobe 2>/dev/null || echo none)"
+              modprobe vgem 2>&1 && echo "modprobe vgem OK" || echo "modprobe vgem FAILED"
+              ls -l /dev/dri/ 2>&1
+              echo "--- qemu ---"
+              timeout 10 /opt/qemu-virgl/bin/qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+                -display egl-headless -device virtio-gpu-gl -nodefaults -S 2>&1 | head -6 || echo "exit=$? (124=stayed up=GOOD)"
+            ' 2>&1 || echo "outer=$?"
+          echo "===== done ====="
