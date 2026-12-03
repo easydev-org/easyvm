@@ -1,0 +1,17 @@
+name: qemu-gl-probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: privileged daemon modprobe vgem itself, then qemu GL
+        run: |
+          docker pull debian:trixie-slim
+          docker run --rm --privileged --device /dev/kvm --entrypoint sh debian:trixie-slim -c '
+            apt-get update -qq && apt-get install -y -qq kmod >/dev/null 2>&1
+            echo "modprobe: $(command -v modprobe)"
+            modprobe vgem 2>&1 && echo "modprobe vgem OK" || echo "modprobe FAILED"
+            ls -l /dev/dri/ 2>&1
+          '
+          echo "===== done ====="
