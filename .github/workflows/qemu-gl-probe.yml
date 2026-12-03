@@ -5,10 +5,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: vgem + which GL device lets screendump work under egl-headless
+      - name: vgem + real screendump test for both GL devices
         run: |
           sudo modprobe vgem
-          ls -l /dev/dri/renderD128
           docker pull ghcr.io/easydev-org/easyvm:36e0f5c
           probe() {
             dev="$1"
@@ -16,12 +15,14 @@ jobs:
             docker run --rm --device /dev/kvm --device /dev/dri \
               --entrypoint sh ghcr.io/easydev-org/easyvm:36e0f5c -c "
                 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
-                  -display egl-headless -device $dev -monitor none \
-                  -serial none -S -daemonize -pidfile /tmp/q.pid 2>/tmp/q.err || { echo 'QEMU START FAIL:'; cat /tmp/q.err; exit 0; }
-                sleep 4
-                echo '--- device help has gl? ---'
-                qemu-system-x86_64 -device help 2>/dev/null | grep -iE 'virtio-(vga|gpu)-gl'
-                echo '--- screendump via HMP (@@ is not used; use monitor socket below) ---'
+                  -display egl-headless -device $dev -serial none \
+                  -monitor unix:/tmp/mon.sock,server=on,wait=off \
+                  -daemonize -pidfile /tmp/q.pid 2>/tmp/q.err || { echo STARTFAIL; cat /tmp/q.err; exit 0; }
+                sleep 3
+                # HMP screendump over the monitor socket
+                printf 'screendump /tmp/shot.ppm\nquit\n' | socat - UNIX-CONNECT:/tmp/mon.sock 2>/tmp/mon.err || cat /tmp/mon.err
+                sleep 2
+                if [ -f /tmp/shot.ppm ]; then echo \"SCREENDUMP OK size=\$(stat -c %s /tmp/shot.ppm)\"; head -c 20 /tmp/shot.ppm | tr -d '\0'; else echo 'SCREENDUMP: no file'; fi
                 kill \$(cat /tmp/q.pid) 2>/dev/null || true
               "
           }
