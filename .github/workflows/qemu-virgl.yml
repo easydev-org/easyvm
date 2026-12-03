@@ -104,7 +104,11 @@ jobs:
             echo "=== egl-headless display must exist ==="
             qemu-system-x86_64 -display help 2>&1 | grep -i egl-headless
             echo "=== Skylake-Client-v4 must be a known cpu ==="
-            qemu-system-x86_64 -cpu help 2>&1 | grep -q Skylake-Client-v4
+            # CAPTURE FIRST, THEN SEARCH: `grep -q` closes the pipe on first match, the writer takes
+            # SIGPIPE, and `set -euo pipefail` reports failure for a check that succeeded. The repo's
+            # own workflow_test.go forbids the pipe form for this reason.
+            cpus=$(qemu-system-x86_64 -cpu help 2>&1)
+            printf '%s\n' "$cpus" | grep 'Skylake-Client-v4' >/dev/null
             echo "=== virglrenderer linked ==="
             ldd $(command -v qemu-system-x86_64) | grep -i virgl
             qemu-img --version | head -1
