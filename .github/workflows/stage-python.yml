@@ -348,6 +348,12 @@ jobs:
           max_bytes: "60000"
           command: |
             set -eu
+            # GITHUB_TOKEN IS EXPORTED BECAUSE THE DISK EDIT PULLS THE easyfsmod APPLIANCE FROM ghcr.
+            # easyfsmod reads a LOCAL appliance (never pulls itself), so tools/disk-config.py's
+            # _ensure_appliance pulls easyfsmod-debian-disk/-kernel from the easydev-org/easyfsmod
+            # package at run time - and that package needs a credential. MEASURED: without it,
+            # `easyfsmod-debian-disk needs a credential (HTTP 401)`.
+            export GITHUB_TOKEN="${{ github.token }}"
             disk="$WORK/disk.raw"
             [ -f "$disk" ] || disk="$WORK/disk.qcow2"
             [ -f "$disk" ] || { echo "::error::no disk at $WORK/disk.raw or disk.qcow2"; exit 1; }
