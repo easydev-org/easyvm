@@ -115,7 +115,13 @@ jobs:
       # boot oneshot into the pulled disk with libguestfs, whose tiny appliance runs faster on KVM;
       # without the device it still works over TCG, only slower. The DISK'S OWN guest is launched by
       # the daemon service, which has its own /dev/kvm.
-      options: --cap-add NET_RAW --device /dev/kvm
+      # = THE HOST DOCKER SOCKET, SO THE disk-config STEP CAN RUN THE easyfsmod RUNTIME IMAGE ==========
+      # disk-config edits the disk by `docker run ghcr.io/easydev-org/easyfsmod:debian` (qemu + the 8 GiB
+      # appliance live THERE, not in this image). A job container has no daemon of its own, so it borrows
+      # the host's via the socket; `--volumes-from $HOSTNAME` then reuses THIS container's volumes so the
+      # disk path is identical inside and out. /dev/kvm is passed through for the nested appliance qemu.
+      # If the socket is absent (a plain runner), disk-config falls back to guestfish (libguestfs, in-image).
+      options: --cap-add NET_RAW --device /dev/kvm --volume /var/run/docker.sock:/var/run/docker.sock
     services:
       daemon:
         # THE ENGINE'S IMAGE, WHOSE CMD IS `serve --work /work --http :8080`. A `services:` container
@@ -348,12 +354,20 @@ jobs:
           max_bytes: "60000"
           command: |
             set -eu
-            # GITHUB_TOKEN IS EXPORTED BECAUSE THE DISK EDIT PULLS THE easyfsmod APPLIANCE FROM ghcr.
-            # easyfsmod reads a LOCAL appliance (never pulls itself), so tools/disk-config.py's
-            # _ensure_appliance pulls easyfsmod-debian-disk/-kernel from the easydev-org/easyfsmod
-            # package at run time - and that package needs a credential. MEASURED: without it,
-            # `easyfsmod-debian-disk needs a credential (HTTP 401)`.
+            # = PRE-PULL THE easyfsmod RUNTIME IMAGE, THEN EDIT THE DISK WITH IT =====================
+            # tools/disk-config.py runs `docker run ghcr.io/easydev-org/easyfsmod:debian` (qemu + the 8 GiB
+            # appliance live there, not in this job's image), sharing this container's volumes with
+            # `--volumes-from`. Pull it first through ghcr (needs the token), so the step sees the image and
+            # never pays a missing-image error. If docker/the socket is absent, disk-config falls back to
+            # guestfish (libguestfs is in the client image).
             export GITHUB_TOKEN="${{ github.token }}"
+            img="ghcr.io/easydev-org/easyfsmod:debian"
+            if docker version >/dev/null 2>&1; then
+              echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
+              docker pull "$img" || echo "::warning::could not pull $img; disk-config will fall back to guestfish"
+            else
+              echo "::warning::no docker daemon in this job (socket not mounted); disk-config uses guestfish"
+            fi
             disk="$WORK/disk.raw"
             [ -f "$disk" ] || disk="$WORK/disk.qcow2"
             [ -f "$disk" ] || { echo "::error::no disk at $WORK/disk.raw or disk.qcow2"; exit 1; }
