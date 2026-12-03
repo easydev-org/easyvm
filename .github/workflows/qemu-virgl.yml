@@ -89,14 +89,21 @@ jobs:
       - name: prove the binaries DO have virgl and the microvm CPU
         run: |
           set -euo pipefail
+          # THE TOOLCHAIN IMAGE PUTS qemu UNDER /opt/qemu-virgl/bin, NOT ON PATH (it is a file source
+          # that the runtime image COPYs from, not a runnable image). MEASURED on run 47035602071: a
+          # bare `qemu-system-x86_64` answered `not found` in the test step though the built image
+          # itself had already proven the GL devices exist. So the test uses the FULL PATH and the
+          # bundled libs on LD_LIBRARY_PATH, exactly as the runtime image will.
           docker run --rm --entrypoint sh qemu-virgl:test -c '
             set -eux
+            export PATH=/opt/qemu-virgl/bin:$PATH
+            export LD_LIBRARY_PATH=/opt/qemu-virgl/lib:/opt/qemu-virgl/lib/x86_64-linux-gnu
             qemu-system-x86_64 --version | head -1
             echo "=== virtio-gpu-gl must exist ==="
             qemu-system-x86_64 -device help 2>&1 | grep -iE "virtio-(vga|gpu)-gl"
             echo "=== egl-headless display must exist ==="
             qemu-system-x86_64 -display help 2>&1 | grep -i egl-headless
-            echo "=== Skylake-Client-v4 must be a known cpu (the whole image depends on it) ==="
+            echo "=== Skylake-Client-v4 must be a known cpu ==="
             qemu-system-x86_64 -cpu help 2>&1 | grep -q Skylake-Client-v4
             echo "=== virglrenderer linked ==="
             ldd $(command -v qemu-system-x86_64) | grep -i virgl
