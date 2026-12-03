@@ -1,0 +1,34 @@
+name: qemu-gl-probe
+# CI-ONLY probe: does the virgl qemu init -display egl-headless with NO /dev/dri (a GPU-less runner)?
+# Prints qemu's OWN stderr so a boot failure like "eglInitialize failed" is named, not guessed.
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/easydev-org/easyvm:36e0f5c
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --device /dev/kvm
+    steps:
+      - name: no /dev/dri here
+        run: ls -la /dev/dri 2>&1 || echo "NO /dev/dri (GPU-less runner, as expected)"
+      - name: qemu egl-headless with virtio-gpu-gl, capture stderr
+        run: |
+          set +e
+          echo "=== egl-headless + virtio-gpu-gl (no kernel/disk) ==="
+          timeout 20 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+            -display egl-headless -device virtio-gpu-gl,xres=1024,yres=768 \
+            -nodefaults -S 2>&1 | head -30
+          echo "rc=$?"
+          echo "=== egl-headless with explicit llvmpipe env ==="
+          EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe \
+          timeout 20 qemu-system-x86_64 -machine microvm,accel=kvm,pcie=on -m 512 \
+            -display egl-headless -device virtio-gpu-gl,xres=1024,yres=768 \
+            -nodefaults -S 2>&1 | head -30
+          echo "rc=$?"
+          echo "=== does mesa have a software render node option? ==="
+          ls /usr/lib/x86_64-linux-gnu/dri/ 2>/dev/null | grep -iE "swrast|kms|llvmpipe"
