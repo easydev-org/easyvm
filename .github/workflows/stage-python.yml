@@ -404,8 +404,8 @@ jobs:
             #
             # `matrix.agent_url` lets a leg pin its own agent build; the default is the current release
             # that carries `-connect` (the reverse channel the daemon listens for).
-            if [ -n "${{ matrix.agent_url || 'https://github.com/easydev-org/easyvm-agent/releases/download/v0.0.7/easyvm-agent-linux-amd64' }}" ]; then
-              agent_url="${{ matrix.agent_url || 'https://github.com/easydev-org/easyvm-agent/releases/download/v0.0.7/easyvm-agent-linux-amd64' }}"
+            if [ -n "${{ matrix.agent_url || 'https://github.com/easydev-org/easyvm-agent/releases/download/v0.0.8/easyvm-agent-linux-amd64' }}" ]; then
+              agent_url="${{ matrix.agent_url || 'https://github.com/easydev-org/easyvm-agent/releases/download/v0.0.8/easyvm-agent-linux-amd64' }}"
               echo "=== publishing the guest agent from $agent_url"
               curl -fsSL --retry 3 -o "$WORK/easyvm-agent" "$agent_url"
               ls -l "$WORK/easyvm-agent"
@@ -433,7 +433,7 @@ jobs:
             import sys, urllib.request
             src, name, host = sys.argv[1], sys.argv[2], sys.argv[3]
             body = open(src, "rb").read().decode()
-            body = body.replace("__TARGET_HOST__", host).replace("__BRIDGE_DNS__", "172.30.0.1")
+            body = body.replace("__TARGET_HOST__", host).replace("__BRIDGE_DNS__", "172.30.0.1").replace("__AGENT_HOST__", "172.30.0.1:47590")
             data = body.encode()
             req = urllib.request.Request("http://daemon:8080/shared/" + name, data=data,
                                          method="POST",
