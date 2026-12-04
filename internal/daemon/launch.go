@@ -297,69 +297,6 @@ func channelDied(msg string) bool {
 		strings.Contains(msg, "closed the connection while running")
 }
 
-// qgaOne runs one guest-agent command. `text` is the agent's command name followed by arguments.
-//
-// The guest agent speaks JSON and this endpoint is for the cases ssh cannot reach; keeping the
-// shape minimal is honest: we support `ping`, `info` and `exec`, which are the three the pipeline
-// uses.
-func (d *Daemon) qgaOne(req Request) Response {
-	if req.Text == "" {
-		return Response{OK: false, Error: "`qga` needs `text`, e.g. `ping` or `exec id -un`"}
-	}
-	if slot, err := d.runningMachine(); err != nil {
-		return Response{OK: false, Error: err.Error()}
-	} else {
-		return d.qgaOverReverse(slot, req)
-	}
-}
-
-// qgaOverReverse serves `ping`, `info` and `exec` over the machine's REVERSE agent connection (the
-// guest dialled the daemon at boot; see reverse.go). Under NAT-only this is the only way to reach the
-// guest's agent: the daemon cannot dial in.
-//
-// IT DOES NOT FALL BACK TO QGA. The pipeline standardises on easyvm-agent over the reverse channel;
-// qemu-guest-agent (QGA) is the OLD transport and is being removed. A guest that still speaks QGA is
-// a guest whose bootstrap has not been updated, and saying so plainly is better than a silent
-// second path that would keep two transports alive for ever.
-func (d *Daemon) qgaOverReverse(slot *machineSlot, req Request) Response {
-	if slot.reverse == nil {
-		return Response{OK: false, Error: "this machine has no reverse agent listener; it was " +
-			"launched without the agent channel"}
-	}
-	fields := strings.Fields(req.Text)
-	switch fields[0] {
-	case "ping":
-		if err := agentPing(slot.reverse); err != nil {
-			return Response{OK: false, Error: fmt.Sprintf("agent ping: %v", err)}
-		}
-		return Response{OK: true, Output: "ok (easyvm-agent)\n"}
-	case "info":
-		out, err := agentInfoString(slot.reverse)
-		if err != nil {
-			return Response{OK: false, Error: fmt.Sprintf("agent info: %v", err)}
-		}
-		return Response{OK: true, Output: out}
-	case "exec":
-		// THE REST OF THE LINE IS ONE SHELL COMMAND. The agent runs it through the guest's own shell,
-		// chosen by the guest's OS on the agent side (sh -c on Unix, cmd.exe /c on Windows), so the
-		// daemon hands over the LINE verbatim - it does not pick a shell here.
-		line := strings.TrimSpace(strings.TrimPrefix(req.Text, "exec"))
-		if line == "" {
-			return Response{OK: false, Error: "`qga exec` needs a command line"}
-		}
-		code, out, err := agentExec(slot.reverse, line, nil, 120*time.Second)
-		if err != nil {
-			return Response{OK: false, Error: fmt.Sprintf("agent exec: %v", err)}
-		}
-		// THE EXIT STATUS IS PART OF THE ANSWER, and a non-zero one is NOT an error here: the caller
-		// runs a shell line on purpose so it can test (`[ -f /x ] && ...`). An error is a failure to
-		// RUN the command; a status is what the command said.
-		return Response{OK: true, Output: out, Status: code}
-	}
-	return Response{OK: false, Error: fmt.Sprintf("`qga` does not know %q; it knows ping, info and "+
-		"exec", fields[0])}
-}
-
 // runningMachine refuses a request that needs a machine, naming the slot's own phase.
 func (d *Daemon) runningMachine() (*machineSlot, error) {
 	slot, phase := d.slot()

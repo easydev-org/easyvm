@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/easydev-org/easyvm/internal/artifact"
+	"github.com/easydev-org/easyvm/internal/daemon/agentpb"
 	"github.com/easydev-org/easyvm/internal/guest"
 	"github.com/easydev-org/easyvm/internal/journal"
 	"github.com/easydev-org/easyvm/internal/keys"
@@ -168,7 +169,6 @@ func (d *Driver) Facts() (map[string]string, error) {
 	}
 	return d.daemon.Facts()
 }
-
 
 // newDriverCore builds a driver from facts rather than from a walkthrough file.
 //
@@ -1302,16 +1302,15 @@ func (d *Driver) shutdownOverSSH() error {
 	return nil
 }
 
-// shutdownOverAgent asks the guest's own qemu-guest-agent to power off.
+// shutdownOverAgent asks the guest's easyvm-agent (over the reverse channel) to power off.
 func (d *Driver) shutdownOverAgent() error {
-	sock := filepath.Join(d.work, "qga.sock")
-	if _, err := os.Stat(sock); err != nil {
-		return fmt.Errorf("`shutdown: guest_agent` needs the agent's socket at %s: %v. The guest "+
-			"must have qemu-guest-agent installed AND running - `prove the guest agent is running` "+
-			"is the step that checks it", sock, err)
+	slot, phase := d.daemon.slot()
+	if slot == nil || phase != slotRunning || slot.reverse == nil {
+		return fmt.Errorf("`shutdown: guest_agent` needs the reverse agent channel; the guest must " +
+			"be running easyvm-agent with -connect (the bootstrap installs it)")
 	}
 	d.logf("  asking the guest agent to shut down")
-	if err := qgaShutdown(sock, "powerdown"); err != nil {
+	if err := agentShutdown(slot.reverse, agentpb.Mode2_POWERDOWN, 60*time.Second); err != nil {
 		return fmt.Errorf("guest agent shutdown: %w", err)
 	}
 	return nil
@@ -1451,27 +1450,30 @@ func (m machineControl) PressPowerButton() error {
 	return m.d.shutdownOverACPI()
 }
 
-// GuestAgent runs one qemu-guest-agent command.
+// GuestAgent runs one easyvm-agent command over the reverse channel.
 //
-// THE NAMES ARE THE PROTOCOL'S OWN, so a reader of the walkthrough and a reader of the QGA schema see
-// the same words. This switch is the whole list, so an unknown name is refused here rather than
-// reaching the agent and coming back in its vocabulary.
+// THE NAMES ARE THE PROTOCOL'S OWN. `exec`, `ping`, `info`, `shutdown` all go to the guest's
+// easyvm-agent; there is no qemu-guest-agent path any more.
 func (m machineControl) GuestAgent(command string, args map[string]any) (string, error) {
-	sock := filepath.Join(m.d.work, "qga.sock")
-	if _, err := os.Stat(sock); err != nil {
-		return "", fmt.Errorf("no guest agent socket at %s: %v. The guest must have "+
-			"qemu-guest-agent installed AND running", sock, err)
+	slot, phase := m.d.daemon.slot()
+	if slot == nil || phase != slotRunning || slot.reverse == nil {
+		return "", fmt.Errorf("no reverse agent channel; the guest must run easyvm-agent with -connect")
 	}
 	switch command {
 	case "ping":
-		return "", qgaPing(sock)
+		return "", agentPing(slot.reverse)
 	case "info":
-		return qgaInfo(sock)
+		return agentInfoString(slot.reverse)
 	case "shutdown":
-		mode, _ := args["mode"].(string)
-		return "", qgaShutdown(sock, mode)
+		mode := agentpb.Mode2_POWERDOWN
+		if s, _ := args["mode"].(string); s == "reboot" {
+			mode = agentpb.Mode2_REBOOT
+		} else if s == "halt" {
+			mode = agentpb.Mode2_HALT
+		}
+		return "", agentShutdown(slot.reverse, mode, 60*time.Second)
 	case "exec":
-		code, out, err := qgaExec(sock, stringsOf(args["argv"]),
+		code, out, err := agentExec(slot.reverse, "", stringsOf(args["argv"]),
 			time.Duration(floatOf(args["timeout"], 300)*float64(time.Second)))
 		if err != nil {
 			return out, err
@@ -1480,22 +1482,9 @@ func (m machineControl) GuestAgent(command string, args map[string]any) (string,
 			return out, fmt.Errorf("the command exited %d: %s", code, out)
 		}
 		return out, nil
-	case "file-write":
-		path, _ := args["path"].(string)
-		body, _ := args["body"].(string)
-		return "", qgaWriteFile(sock, path, []byte(body))
-	case "file-read":
-		path, _ := args["path"].(string)
-		data, err := qgaReadFile(sock, path)
-		return string(data), err
-	case "set-time":
-		return "", qgaSetTime(sock, time.Now())
-	case "interfaces":
-		out, err := qgaNetworkInterfaces(sock)
-		return strings.Join(out, "\n"), err
 	}
-	return "", fmt.Errorf("`qga: %s` is not a command this build runs; the ones it runs are ping, "+
-		"info, shutdown, exec, file-read, file-write, set-time and interfaces", command)
+	return "", fmt.Errorf("`guest_agent: %s` is not a command this build runs; the ones it runs are "+
+		"ping, info, shutdown and exec", command)
 }
 
 func stringsOf(v any) []string {
@@ -1717,7 +1706,6 @@ func copyFile(from, dest string) error {
 	return err
 }
 
-
 // --- snapshots ---------------------------------------------------------------------
 //
 // SEE THE NOTE IN package qmp FOR WHY THIS IS A MIGRATION AND NOT `savevm`. The short version: the
@@ -1926,4 +1914,3 @@ func ovmfVarsTemplate(d *Driver) string {
 	}
 	return "/usr/share/OVMF/OVMF_VARS_4M.fd"
 }
-

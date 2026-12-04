@@ -106,6 +106,13 @@ func (d *Daemon) agentOne(req Request) Response {
 			return Response{OK: false, Error: fmt.Sprintf("agent exec: %v", err)}
 		}
 		return Response{OK: true, Output: out, Status: code}
+
+	case "/shutdown":
+		mode := shutdownMode(req.AgentBody)
+		if err := agentShutdown(slot.reverse, mode, timeout); err != nil {
+			return Response{OK: false, Error: fmt.Sprintf("agent shutdown: %v", err)}
+		}
+		return Response{OK: true, Output: `{"shutting_down":true}`, Status: 200}
 	}
 	return Response{OK: false, Error: fmt.Sprintf("`agent` does not serve %q over the reverse "+
 		"protocol; it serves /healthz, /info and /exec (the easyvm-agent v1 ops are ping, info, exec, "+

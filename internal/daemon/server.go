@@ -517,7 +517,9 @@ func (d *Daemon) handle(req Request) Response {
 	case protocol.CommandSSH:
 		return d.sshOne(req)
 	case protocol.CommandQGA:
-		return d.qgaOne(req)
+		// `qga` IS AN ALIAS FOR `agent` NOW: there is no qemu-guest-agent path. A caller that still
+		// sends `qga` gets the easyvm-agent over the reverse channel, the only transport there is.
+		return d.agentOne(req)
 	case protocol.CommandADB:
 		return d.adbOne(req)
 	case protocol.CommandAgent:

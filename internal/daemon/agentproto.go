@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -232,4 +233,29 @@ func agentInfoString(r *reverseAgent) (string, error) {
 		return "", err
 	}
 	return string(b) + "\n", nil
+}
+
+// agentShutdown asks the guest to power off via the agent's shutdown op. The op answers FIRST, then
+// acts, so the reply arrives before the machine stops (a command run as a child would kill the agent
+// before it could answer).
+func agentShutdown(r *reverseAgent, mode agentpb.Mode2, timeout time.Duration) error {
+	c, err := r.waitConn(timeout)
+	if err != nil {
+		return err
+	}
+	_, err = c.roundTrip(&agentpb.Request{Op: &agentpb.Request_Shutdown{
+		Shutdown: &agentpb.ShutdownRequest{Mode: mode}}}, timeout)
+	return err
+}
+
+// shutdownMode parses an optional {"mode":"halt|powerdown|reboot"} body; default powerdown.
+func shutdownMode(body string) agentpb.Mode2 {
+	switch {
+	case strings.Contains(body, "reboot"):
+		return agentpb.Mode2_REBOOT
+	case strings.Contains(body, "halt"):
+		return agentpb.Mode2_HALT
+	default:
+		return agentpb.Mode2_POWERDOWN
+	}
 }

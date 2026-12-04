@@ -79,21 +79,6 @@ func TestEveryShutdownMethodStopsTheMachineAndWaits(t *testing.T) {
 	}
 }
 
-// AND THE AGENT'S SHUTDOWN READS ITS ANSWER, because "sent" and "accepted" are different.
-func TestTheAgentShutdownReadsItsAnswer(t *testing.T) {
-	body, err := os.ReadFile("qga.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := string(body)
-	for _, want := range []string{"guest-shutdown", `json:"error"`, "isEOF"} {
-		if !strings.Contains(src, want) {
-			t.Fatalf("the agent shutdown is missing %q; a request that is written and not answered "+
-				"reports a shutdown that never started", want)
-		}
-	}
-}
-
 // A SECOND `Wait()` ON AN ALREADY-REAPED PROCESS BLOCKS FOREVER, AND IT DID.
 //
 // MEASURED ON UBUNTU-VM: the leg sat in `follow it` for thirty minutes with `status` still saying
