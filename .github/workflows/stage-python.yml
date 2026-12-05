@@ -171,43 +171,6 @@ jobs:
         # SO THE REPOSITORY'S OWN FILES ARE HERE FOR FREE: a walkthrough `.py`, `scripts/seed.py`,
         # `.github/pull-artifact.sh`.
 
-      - name: live control console (debug only)
-        # = A TWO-WAY CHANNEL INTO THIS RUNNING JOB, WHEN A LEG ASKS FOR ONE ==================
-        #
-        # `easydev-org/ghactrl/action@main` runs ghactrl-agent inside this job: it dials OUT to the
-        # relay, adopts the operator's git identity, and serves a console an operator drives with
-        # `ghactrl-cli operator --job <name> --exec "<line>"`. It replaces the old
-        # `easyactions/control` step: the difference is that the secret is MINTED by the operator's
-        # `ghactrl-cli dispatch`, not stored anywhere, and the action reads jobname/secret/server
-        # from the CALLER's dispatch inputs (`github.event.inputs`) rather than from `with:`.
-        #
-        # A reusable workflow keeps the caller's event context, so `github.event.inputs.jobname` here
-        # is the CALLER's dispatch input.
-        #
-        # THE GATE IS THE CALLER'S `jobname`, NOT `matrix.control`. `matrix.control` was wrong: a
-        # leg's matrix entry often has no `control` field at all, so `matrix.control` is empty/false
-        # and the agent would never start even for a console dispatch - a gate that can only ever be
-        # shut is worse than none. `ghactrl-cli dispatch` is the ONE thing that sets jobname (it
-        # mints the secret and fills all three), so "jobname is non-empty" is exactly "an operator
-        # asked for a console", and it is the same condition the action itself reads. A plain
-        # `gh workflow run` leaves jobname empty, so no console opens and no agent is started.
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.jobname != ''
-        uses: easydev-org/ghactrl/action@main
-        with:
-          release: v0.0.3
-          # DETACH: THE AGENT MUST OUTLIVE THIS STEP, BECAUSE THE WALKTHROUGH RUNS AFTER IT.
-          #
-          # The action's default is FOREGROUND ("the step IS the console", blocking until the job
-          # ends). That is right when the console is the whole job, but here it is one step among
-          # many: in the foreground it would block forever and the walkthrough below would never
-          # run (MEASURED on run 47505061714 - the console step sat in progress with only
-          # ghactrl-agent alive and no easyvm-run ever started). `detach: true` backgrounds the
-          # agent via setsid so the following steps run while it keeps serving the console.
-          detach: 'true'
-          # A cap so a forgotten console cannot pin the job beyond its own run; the job's
-          # timeout-minutes is the hard bound regardless.
-          max-seconds: '7200'
-
       - name: the two containers, and the two names of one directory
         # THE PROBE'S OWN ASSERTIONS, RE-RUN FOR THIS LEG, so a broken service is this step rather
         # than a script failure forty minutes in. It prints both names because they are the bug this
