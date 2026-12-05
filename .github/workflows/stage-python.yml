@@ -99,6 +99,17 @@ on:
         type: string
         default: "vmpass"
 
+    # = THE DEBUG CONSOLE'S RELAY ADDRESS, AND IT IS OPTIONAL ==========================
+    #
+    # A leg sets `matrix.control: true` to open a live two-way console into THIS job (see the
+    # `control` step below). The address is a secret because it is the thing an operator needs to
+    # reach the job; a runner needs no token. Absent, the control step is skipped and the job is an
+    # ordinary one - so the same workflow is "debug with a console" or "just run", by one matrix flag.
+    secrets:
+      CONTROL_RELAY_URL:
+        description: "wss://<relay>/ws - opens a live control console when matrix.control is true"
+        required: false
+
 jobs:
   stage:
     runs-on: ubuntu-24.04
@@ -169,6 +180,24 @@ jobs:
         #
         # SO THE REPOSITORY'S OWN FILES ARE HERE FOR FREE: a walkthrough `.py`, `scripts/seed.py`,
         # `.github/pull-artifact.sh`.
+
+      - name: live control console (debug only)
+        # = A TWO-WAY CHANNEL INTO THIS RUNNING JOB, WHEN A LEG ASKS FOR ONE ==================
+        #
+        # MEASURED WHY THIS EXISTS FOR tiny11: the surgery runs in a Windows guest for an hour and the
+        # GitHub check-run (log-stream) FREEZES for long stretches, so a healthy run and a wedged one
+        # look identical from outside - several run were cancelled while they were progressing. This
+        # step opens a console an operator can drive from outside GitHub: run commands in THIS job,
+        # see their output as it streams, and read the guest through the daemon the job already has.
+        #
+        # IT IS GATED ON `matrix.control`, so a normal leg never pays for it and never needs the
+        # secret. The action only runs on workflow_dispatch and takes its name from that dispatch's own
+        # `name` input - see the action's README for why the name is not a `with:` value.
+        if: matrix.control
+        uses: easydev-org/easyactions/control@main
+        with:
+          relay-url: ${{ secrets.CONTROL_RELAY_URL }}
+          max-seconds: "7200"
 
       - name: the two containers, and the two names of one directory
         # THE PROBE'S OWN ASSERTIONS, RE-RUN FOR THIS LEG, so a broken service is this step rather
