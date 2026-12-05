@@ -181,15 +181,20 @@ jobs:
         # `ghactrl-cli dispatch`, not stored anywhere, and the action reads jobname/secret/server
         # from the CALLER's dispatch inputs (`github.event.inputs`) rather than from `with:`.
         #
-        # A reusable workflow keeps the caller's event context, so `github.event.inputs.jobname` is
-        # the caller's dispatch input. THE GATE IS `matrix.control`: a leg that does not ask for a
-        # console never runs this and never needs the three inputs. The step returns at once; the
-        # agent survives the job via setsid, and the `sleep` below keeps the job open while an
-        # operator works.
-        if: matrix.control
+        # A reusable workflow keeps the caller's event context, so `github.event.inputs.jobname` here
+        # is the CALLER's dispatch input.
+        #
+        # THE GATE IS THE CALLER'S `jobname`, NOT `matrix.control`. `matrix.control` was wrong: a
+        # leg's matrix entry often has no `control` field at all, so `matrix.control` is empty/false
+        # and the agent would never start even for a console dispatch - a gate that can only ever be
+        # shut is worse than none. `ghactrl-cli dispatch` is the ONE thing that sets jobname (it
+        # mints the secret and fills all three), so "jobname is non-empty" is exactly "an operator
+        # asked for a console", and it is the same condition the action itself reads. A plain
+        # `gh workflow run` leaves jobname empty, so no console opens and no agent is started.
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.jobname != ''
         uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.1
+          release: v0.0.3
 
       - name: the two containers, and the two names of one directory
         # THE PROBE'S OWN ASSERTIONS, RE-RUN FOR THIS LEG, so a broken service is this step rather
