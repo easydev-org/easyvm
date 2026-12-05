@@ -195,6 +195,18 @@ jobs:
         uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.3
+          # DETACH: THE AGENT MUST OUTLIVE THIS STEP, BECAUSE THE WALKTHROUGH RUNS AFTER IT.
+          #
+          # The action's default is FOREGROUND ("the step IS the console", blocking until the job
+          # ends). That is right when the console is the whole job, but here it is one step among
+          # many: in the foreground it would block forever and the walkthrough below would never
+          # run (MEASURED on run 47505061714 - the console step sat in progress with only
+          # ghactrl-agent alive and no easyvm-run ever started). `detach: true` backgrounds the
+          # agent via setsid so the following steps run while it keeps serving the console.
+          detach: 'true'
+          # A cap so a forgotten console cannot pin the job beyond its own run; the job's
+          # timeout-minutes is the hard bound regardless.
+          max-seconds: '7200'
 
       - name: the two containers, and the two names of one directory
         # THE PROBE'S OWN ASSERTIONS, RE-RUN FOR THIS LEG, so a broken service is this step rather
