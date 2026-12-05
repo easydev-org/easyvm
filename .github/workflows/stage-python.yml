@@ -171,27 +171,6 @@ jobs:
         # SO THE REPOSITORY'S OWN FILES ARE HERE FOR FREE: a walkthrough `.py`, `scripts/seed.py`,
         # `.github/pull-artifact.sh`.
 
-      - name: live control console (debug only)
-        # = A TWO-WAY CHANNEL INTO THIS RUNNING JOB, WHEN A LEG ASKS FOR ONE ==================
-        #
-        # MEASURED WHY THIS EXISTS FOR tiny11: the surgery runs in a Windows guest for an hour and the
-        # GitHub check-run (log-stream) FREEZES for long stretches, so a healthy run and a wedged one
-        # look identical from outside - several run were cancelled while they were progressing. This
-        # step opens a console an operator can drive from outside GitHub: run commands in THIS job,
-        # see their output as it streams, and read the guest through the daemon the job already has.
-        #
-        # IT IS GATED ON `matrix.control`, so a normal leg never pays for it and never needs the
-        # secret. The action only runs on workflow_dispatch and takes its name from that dispatch's own
-        # `name` input - see the action's README for why the name is not a `with:` value.
-        if: matrix.control
-        uses: easydev-org/easyactions/control@main
-        with:
-          # THE RELAY URL IS PUBLIC AND NEEDS NO SECRET. The runner side of `control` needs no token -
-          # only an OPERATOR does, and the operator's token lives with the operator, never here and
-          # never in any repository. So this is a literal address, and there is no secret to leak.
-          relay-url: "wss://relay.fenjin.org/ws"
-          max-seconds: "7200"
-
       - name: the two containers, and the two names of one directory
         # THE PROBE'S OWN ASSERTIONS, RE-RUN FOR THIS LEG, so a broken service is this step rather
         # than a script failure forty minutes in. It prints both names because they are the bug this
