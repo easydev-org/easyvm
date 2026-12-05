@@ -171,6 +171,26 @@ jobs:
         # SO THE REPOSITORY'S OWN FILES ARE HERE FOR FREE: a walkthrough `.py`, `scripts/seed.py`,
         # `.github/pull-artifact.sh`.
 
+      - name: live control console (debug only)
+        # = A TWO-WAY CHANNEL INTO THIS RUNNING JOB, WHEN A LEG ASKS FOR ONE ==================
+        #
+        # `easydev-org/ghactrl/action@main` runs ghactrl-agent inside this job: it dials OUT to the
+        # relay, adopts the operator's git identity, and serves a console an operator drives with
+        # `ghactrl-cli operator --job <name> --exec "<line>"`. It replaces the old
+        # `easyactions/control` step: the difference is that the secret is MINTED by the operator's
+        # `ghactrl-cli dispatch`, not stored anywhere, and the action reads jobname/secret/server
+        # from the CALLER's dispatch inputs (`github.event.inputs`) rather than from `with:`.
+        #
+        # A reusable workflow keeps the caller's event context, so `github.event.inputs.jobname` is
+        # the caller's dispatch input. THE GATE IS `matrix.control`: a leg that does not ask for a
+        # console never runs this and never needs the three inputs. The step returns at once; the
+        # agent survives the job via setsid, and the `sleep` below keeps the job open while an
+        # operator works.
+        if: matrix.control
+        uses: easydev-org/ghactrl/action@main
+        with:
+          release: v0.0.1
+
       - name: the two containers, and the two names of one directory
         # THE PROBE'S OWN ASSERTIONS, RE-RUN FOR THIS LEG, so a broken service is this step rather
         # than a script failure forty minutes in. It prints both names because they are the bug this
