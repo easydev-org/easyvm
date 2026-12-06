@@ -495,7 +495,8 @@ jobs:
               --var out="${{ matrix.out }}" \
               --var user="${{ inputs.user }}" \
               --var password="${{ inputs.password }}" \
-              --var seed_password="${{ matrix.seed_password || inputs.seed_password || 'vmpass' }}"
+              --var seed_password="${{ matrix.seed_password || inputs.seed_password || 'vmpass' }}" \
+              --var disk_gb="${{ inputs.disk_gb }}"
 
       - name: why qemu would not start, and what it said
         # QEMU'S OWN STDERR GOES TO THE DAEMON CONTAINER, WHICH IS A `services:` SIBLING - so nothing
